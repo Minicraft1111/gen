@@ -46,6 +46,7 @@ import java.util.zip.Deflater;
 public final class PacketBridge {
 
     private static final double PE_EYE_OFFSET = 1.62;
+    private static final float PE_EYE_OFFSET_F = 1.62f;
     private static final Pattern MC_COLOR_PATTERN = Pattern.compile("(?i)\\u00A7[0-9A-FK-OR]");
 
     private PacketBridge() {
@@ -80,6 +81,19 @@ public final class PacketBridge {
             return;
         }
 
+        if ((session.rakNetClient != null || session.enforcePreSpawnOrdering)
+                && !session.spawned
+                && logical != LogicalPacket.PLAY_STATUS
+                && logical != LogicalPacket.DISCONNECT
+                && logical != LogicalPacket.START_GAME
+                && logical != LogicalPacket.CRAFTING_DATA) {
+            if (session.preSpawnPePackets.size() < 1024) {
+                in.readerIndex(in.readerIndex() - 1);
+                session.preSpawnPePackets.addLast(in.retainedSlice());
+            }
+            return;
+        }
+
         ByteBufAllocator alloc = session.javaChannel.alloc();
 
         switch (logical) {
@@ -105,7 +119,12 @@ public final class PacketBridge {
             }
             case START_GAME -> {
                 in.readInt(); // seed
-                int dimension = in.readByte();
+                int rawDimension = in.readByte();
+                int dimension = switch (rawDimension) {
+                    case -1 -> -1;
+                    case 1, 2 -> 1;
+                    default -> 0;
+                };
                 in.readInt(); // generator
                 int gamemode = in.readInt() & 0x03;
                 long eid = in.readLong();
@@ -122,7 +141,7 @@ public final class PacketBridge {
                 session.allowFlight = (gamemode == 1 || gamemode == 3);
                 session.dimension = dimension;
                 session.x = px;
-                session.y = py;
+                session.y = snapFeetPrecision(py);
                 session.z = pz;
                 session.spawnChunkX = Math.floorDiv((int) Math.floor(px), 16);
                 session.spawnChunkZ = Math.floorDiv((int) Math.floor(pz), 16);
@@ -162,15 +181,19 @@ public final class PacketBridge {
                 // 4. Java Player Abilities (0x39)
                 sendJavaPlayerAbilities(session);
 
-                // 5. Hold initial PlayerPosLook (0x08) until spawn chunk arrives (with 1400ms fallback)
+                // 5. Hold initial PlayerPosLook (0x08) until spawn footprint chunks arrive (with 3500ms fallback)
                 // so the Java client never drops through unloaded terrain on login.
-                session.cancelPendingPosLook();
-                session.pendingPosLookTask = session.javaChannel.eventLoop().schedule(() -> {
-                    if (session.javaChannel.isActive() && session.pendingInitialPosLook) {
-                        flushInitialPosLook(session);
-                    }
-                }, 1400, TimeUnit.MILLISECONDS);
+                scheduleFallbackPosLook(session);
                 session.spawned = true;
+
+                ByteBuf buffered;
+                while ((buffered = session.preSpawnPePackets.pollFirst()) != null) {
+                    try {
+                        handlePePacket(session, buffered);
+                    } finally {
+                        buffered.release();
+                    }
+                }
             }
             case FULL_CHUNK_DATA -> {
                 int chunkX = in.readInt();
@@ -208,9 +231,7 @@ public final class PacketBridge {
                                         handlePeBlockEntityCompound(session, pbe.x(), pbe.y(), pbe.z(), pbe.tag());
                                     }
                                     session.chunksDelivered++;
-                                    if (session.pendingInitialPosLook && (
-                                            (chunkX == session.spawnChunkX && chunkZ == session.spawnChunkZ)
-                                                    || session.chunksDelivered >= 4)) {
+                                    if (session.pendingInitialPosLook && isSpawnFootprintCached(session)) {
                                         flushInitialPosLook(session);
                                     }
                                 });
@@ -487,19 +508,27 @@ public final class PacketBridge {
                 float headYaw = in.readFloat();
                 float bodyYaw = in.readFloat();
                 float pitch = in.readFloat();
+                double feetY = peEyeToFeetY(py);
                 if (eid == 0L || eid == session.entityId) {
                     session.x = px;
-                    session.y = py - PE_EYE_OFFSET;
+                    session.y = feetY;
                     session.z = pz;
                     session.yaw = headYaw;
                     session.pitch = pitch;
+                    session.spawnChunkX = Math.floorDiv((int) Math.floor(px), 16);
+                    session.spawnChunkZ = Math.floorDiv((int) Math.floor(pz), 16);
                     if (session.pendingInitialPosLook) {
-                        flushInitialPosLook(session);
+                        if (isSpawnFootprintCached(session)) {
+                            flushInitialPosLook(session);
+                        }
+                    } else if (!isSpawnFootprintCached(session)) {
+                        session.pendingInitialPosLook = true;
+                        scheduleFallbackPosLook(session);
                     } else {
+                        adjustSpawnYAboveCachedSurface(session);
                         sendJavaPlayerPosLook(session, session.x, session.y, session.z, headYaw, pitch);
                     }
                 } else {
-                    double feetY = py - PE_EYE_OFFSET;
                     BridgeSession.SpawnedPlayerState prev = session.spawnedRemotePlayers.get(eid);
                     if (prev != null) {
                         session.spawnedRemotePlayers.put(eid, prev.withPos(px, feetY, pz, bodyYaw, headYaw, pitch));
@@ -526,16 +555,28 @@ public final class PacketBridge {
                 float py = in.readFloat(); // PocketMine RespawnPacket::y is FEET Y
                 float pz = in.readFloat();
                 session.x = px;
-                session.y = py;
+                session.y = snapFeetPrecision(py);
                 session.z = pz;
-                session.cancelPendingPosLook();
-                session.pendingInitialPosLook = false;
+                session.spawnChunkX = Math.floorDiv((int) Math.floor(px), 16);
+                session.spawnChunkZ = Math.floorDiv((int) Math.floor(pz), 16);
                 if (session.awaitingRespawn || session.clientRequestedRespawn || session.health <= 0f) {
+                    session.cancelPendingPosLook();
+                    session.pendingInitialPosLook = false;
                     session.health = 20.0f;
                     session.food = 20.0f;
                     session.saturation = 5.0f;
+                    adjustSpawnYAboveCachedSurface(session);
                     sendJavaRespawnSequence(session);
+                } else if (session.pendingInitialPosLook) {
+                    // PocketMine doFirstSpawn() emits RespawnPacket during initial join before terrain finishes loading
+                    if (isSpawnFootprintCached(session)) {
+                        flushInitialPosLook(session);
+                    }
+                } else if (!isSpawnFootprintCached(session)) {
+                    session.pendingInitialPosLook = true;
+                    scheduleFallbackPosLook(session);
                 } else {
+                    adjustSpawnYAboveCachedSurface(session);
                     sendJavaPlayerPosLook(session, session.x, session.y, session.z, session.yaw, session.pitch);
                 }
             }
@@ -552,6 +593,13 @@ public final class PacketBridge {
                 float pitch = in.readFloat();
                 ItemStack held = translatePeSlotToJava(session, ItemStack.readPeSlot(in));
                 PeMetadata meta = PeMetadata.read(in);
+                if (eid == 0L || eid == session.entityId) {
+                    return;
+                }
+                BridgeSession.TrackedEntityState oldTracked = session.trackedEntities.get(eid);
+                if (oldTracked != null && !oldTracked.hologramArmorStandIds().isEmpty()) {
+                    destroyJavaEntities(session, oldTracked.hologramArmorStandIds());
+                }
 
                 UUID javaUuid = session.resolveOrAliasJavaUuid(eid, rawUuid);
                 String savedSkinId = session.playerPeSkinIds.get(javaUuid);
@@ -1048,10 +1096,13 @@ public final class PacketBridge {
                         float yaw = in.readFloat();
                         float headYaw = in.readFloat();
                         float pitch = in.readFloat();
+                        if (eid == 0L || eid == session.entityId) {
+                            continue;
+                        }
                         BridgeSession.TrackedEntityState tracked = session.trackedEntities.get(eid);
                         BridgeSession.SpawnedPlayerState prevPlayer = session.spawnedRemotePlayers.get(eid);
                         boolean isPlayer = (tracked != null && tracked.isPlayer()) || prevPlayer != null;
-                        double feetY = isPlayer ? (py - PE_EYE_OFFSET) : py;
+                        double feetY = resolveRemoteMoveEntityFeetY(session, isPlayer, tracked, prevPlayer, py);
                         if (prevPlayer != null) {
                             session.spawnedRemotePlayers.put(eid, prevPlayer.withPos(px, feetY, pz, yaw, headYaw, pitch));
                         }
@@ -1075,10 +1126,13 @@ public final class PacketBridge {
                     float pitch = (in.readUnsignedByte()) * (360.0f / 256.0f);
                     float yaw = (in.readUnsignedByte()) * (360.0f / 256.0f);
                     float headYaw = (in.readUnsignedByte()) * (360.0f / 256.0f);
+                    if (eid == 0L || eid == session.entityId) {
+                        break;
+                    }
                     BridgeSession.TrackedEntityState tracked = session.trackedEntities.get(eid);
                     BridgeSession.SpawnedPlayerState prevPlayer = session.spawnedRemotePlayers.get(eid);
                     boolean isPlayer = (tracked != null && tracked.isPlayer()) || prevPlayer != null;
-                    double feetY = isPlayer ? (py - PE_EYE_OFFSET) : py;
+                    double feetY = resolveRemoteMoveEntityFeetY(session, isPlayer, tracked, prevPlayer, py);
                     if (prevPlayer != null) {
                         session.spawnedRemotePlayers.put(eid, prevPlayer.withPos(px, feetY, pz, yaw, headYaw, pitch));
                     }
@@ -1097,9 +1151,14 @@ public final class PacketBridge {
             }
             case REMOVE_ENTITY, REMOVE_PLAYER -> {
                 long eid = in.readLong();
+                if (eid == 0L || eid == session.entityId) {
+                    return;
+                }
                 session.spawnedRemotePlayers.remove(eid);
                 UUID removedJavaUuid = session.unbindEntityUuidMapping(eid);
                 if (removedJavaUuid != null && !session.javaUuidOwnerEntityId.containsKey(removedJavaUuid)) {
+                    session.skinLookupInFlight.remove(removedJavaUuid);
+                    session.pendingSkinRefreshSet.remove(removedJavaUuid);
                     if (session.pendingPlayerListRemovals.remove(removedJavaUuid)) {
                         session.playerListProfiles.remove(removedJavaUuid);
                         session.playerDisplayNames.remove(removedJavaUuid);
@@ -1747,12 +1806,201 @@ public final class PacketBridge {
         return pkt;
     }
 
+    public static double peEyeToFeetY(float peEyeY) {
+        double feet = (double) (peEyeY - PE_EYE_OFFSET_F);
+        return snapFeetPrecision(feet);
+    }
+
+    public static double snapFeetPrecision(double feetY) {
+        double grid = Math.round(feetY * 64.0) / 64.0;
+        if (feetY < grid && (grid - feetY) <= 2.5e-4) {
+            return grid;
+        }
+        return feetY;
+    }
+
+    private static double resolveRemoteMoveEntityFeetY(
+            BridgeSession session,
+            boolean isPlayer,
+            BridgeSession.TrackedEntityState tracked,
+            BridgeSession.SpawnedPlayerState prevPlayer,
+            float py
+    ) {
+        if (!isPlayer) {
+            return py;
+        }
+        Boolean usesEye = session.moveEntityUsesEyeOffset;
+        if (usesEye == null) {
+            Double prevFeetY = prevPlayer != null ? prevPlayer.y() : (tracked != null ? tracked.y() : null);
+            if (prevFeetY != null) {
+                double candidateFeet = snapFeetPrecision(py);
+                double candidateEyeToFeet = peEyeToFeetY(py);
+                double errAsFeet = Math.abs(candidateFeet - prevFeetY);
+                double errAsEye = Math.abs(candidateEyeToFeet - prevFeetY);
+                if (errAsEye + 0.5 < errAsFeet) {
+                    session.moveEntityUsesEyeOffset = Boolean.TRUE;
+                    return candidateEyeToFeet;
+                }
+                if (errAsFeet + 0.5 < errAsEye) {
+                    session.moveEntityUsesEyeOffset = Boolean.FALSE;
+                    return candidateFeet;
+                }
+            }
+            return snapFeetPrecision(py);
+        }
+        return Boolean.TRUE.equals(usesEye) ? peEyeToFeetY(py) : snapFeetPrecision(py);
+    }
+
+    private static void scheduleFallbackPosLook(BridgeSession session) {
+        session.cancelPendingPosLook();
+        session.pendingPosLookTask = session.javaChannel.eventLoop().schedule(() -> {
+            if (session.javaChannel.isActive() && session.pendingInitialPosLook) {
+                flushInitialPosLook(session);
+            }
+        }, 3500, TimeUnit.MILLISECONDS);
+    }
+
+    private static boolean isSpawnFootprintCached(BridgeSession session) {
+        int minCx = Math.floorDiv((int) Math.floor(session.x - 0.3), 16);
+        int maxCx = Math.floorDiv((int) Math.floor(session.x + 0.3), 16);
+        int minCz = Math.floorDiv((int) Math.floor(session.z - 0.3), 16);
+        int maxCz = Math.floorDiv((int) Math.floor(session.z + 0.3), 16);
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                if (!session.isChunkCached(cx, cz)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    public static void adjustSpawnYAboveCachedSurface(BridgeSession session) {
+        if (session == null || Double.isNaN(session.y) || session.y < 0.0 || session.y >= 126.0) {
+            return;
+        }
+        double minX = session.x - 0.29;
+        double maxX = session.x + 0.29;
+        double minZ = session.z - 0.29;
+        double maxZ = session.z + 0.29;
+
+        int startBx = (int) Math.floor(minX);
+        int endBx = (int) Math.floor(maxX);
+        int startBz = (int) Math.floor(minZ);
+        int endBz = (int) Math.floor(maxZ);
+        int by = (int) Math.floor(session.y);
+
+        double targetY = session.y;
+        for (int bx = startBx; bx <= endBx; bx++) {
+            for (int bz = startBz; bz <= endBz; bz++) {
+                int cx = Math.floorDiv(bx, 16);
+                int cz = Math.floorDiv(bz, 16);
+                if (!session.isChunkCached(cx, cz)) {
+                    continue;
+                }
+                double hAtBy = cachedJavaBlockCollisionHeight(session, bx, by, bz);
+                if (hAtBy > 0.0) {
+                    double top = by + hAtBy;
+                    if (top > targetY && (top - session.y) <= 1.55
+                            && hasClearHeadroomAbove(session, startBx, endBx, startBz, endBz, top)) {
+                        targetY = Math.max(targetY, top);
+                    }
+                }
+                if (by > 0) {
+                    double hBelow = cachedJavaBlockCollisionHeight(session, bx, by - 1, bz);
+                    if (hBelow > 1.0) {
+                        double topBelow = (by - 1) + hBelow;
+                        if (topBelow > targetY && (topBelow - session.y) <= 1.0
+                                && hasClearHeadroomAbove(session, startBx, endBx, startBz, endBz, topBelow)) {
+                            targetY = Math.max(targetY, topBelow);
+                        }
+                    }
+                }
+            }
+        }
+        session.y = targetY;
+    }
+
+    private static boolean hasClearHeadroomAbove(
+            BridgeSession session,
+            int startBx,
+            int endBx,
+            int startBz,
+            int endBz,
+            double targetFeetY
+    ) {
+        double bodyMinY = targetFeetY + 1e-4;
+        double bodyMaxY = targetFeetY + 1.79;
+        int minHy = Math.max(0, (int) Math.floor(bodyMinY) - 1);
+        int maxHy = Math.min(127, (int) Math.floor(bodyMaxY));
+        for (int hx = startBx; hx <= endBx; hx++) {
+            for (int hz = startBz; hz <= endBz; hz++) {
+                for (int hy = minHy; hy <= maxHy; hy++) {
+                    double h = cachedJavaBlockCollisionHeight(session, hx, hy, hz);
+                    if (h > 0.0 && (hy + h) > bodyMinY && hy < bodyMaxY) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static double cachedJavaBlockCollisionHeight(BridgeSession session, int x, int y, int z) {
+        if (y < 0 || y >= 128) {
+            return 0.0;
+        }
+        int peId = session.getCachedPeBlockId(x, y, z);
+        if (peId == 0) {
+            return 0.0;
+        }
+        int peMeta = session.getCachedPeBlockMeta(x, y, z);
+        BlockPaletteTranslator.MappedState mapped = session.blockTranslator.peBlockToJava(peId, peMeta);
+        return javaBlockCollisionHeight(mapped.id(), mapped.meta());
+    }
+
+    private static double javaBlockCollisionHeight(int javaId, int meta) {
+        return switch (javaId) {
+            case 0, 6, 8, 9, 10, 11, 27, 28, 30, 31, 32, 37, 38, 39, 40,
+                 50, 51, 55, 59, 63, 64, 65, 66, 68, 69, 70, 71, 72, 75, 76,
+                 77, 83, 90, 104, 105, 106, 107, 115, 119, 127, 131, 132,
+                 140, 141, 142, 143, 147, 148, 157, 175, 176, 177,
+                 183, 184, 185, 186, 187, 193, 194, 195, 196, 197 -> 0.0;
+            case 78 -> {
+                int layers = meta & 0x07;
+                yield layers == 0 ? 0.0 : layers * 0.125;
+            }
+            case 171 -> 0.0625;
+            case 111 -> 0.015625;
+            case 93, 94, 149, 150 -> 0.125;
+            case 151, 178 -> 0.375;
+            case 44, 126, 182 -> (meta & 0x08) != 0 ? 1.0 : 0.5;
+            case 53, 67, 108, 109, 114, 128, 134, 135, 136, 156, 163, 164, 180 ->
+                    (meta & 0x04) != 0 ? 1.0 : 0.5;
+            case 92, 144 -> 0.5;
+            case 26 -> 0.5625;
+            case 116 -> 0.75;
+            case 120 -> (meta & 0x04) != 0 ? 1.0 : 0.8125;
+            case 54, 88, 117, 130, 146 -> 0.875;
+            case 60 -> 0.9375;
+            case 96, 167 -> {
+                if ((meta & 0x04) != 0) {
+                    yield 0.0;
+                }
+                yield (meta & 0x08) != 0 ? 1.0 : 0.1875;
+            }
+            case 85, 113, 139, 188, 189, 190, 191, 192 -> 1.5;
+            default -> 1.0;
+        };
+    }
+
     private static void flushInitialPosLook(BridgeSession session) {
         if (!session.pendingInitialPosLook) {
             return;
         }
         session.pendingInitialPosLook = false;
         session.cancelPendingPosLook();
+        adjustSpawnYAboveCachedSurface(session);
         sendJavaPlayerPosLook(session, session.x, session.y, session.z, session.yaw, session.pitch);
     }
 
@@ -1809,7 +2057,8 @@ public final class PacketBridge {
         spawn.writeInt((int) Math.floor(state.z() * 32.0));
         spawn.writeByte((byte) (state.yaw() * 256.0f / 360.0f));
         spawn.writeByte((byte) (state.pitch() * 256.0f / 360.0f));
-        spawn.writeShort(state.heldJavaItemId());
+        int heldId = state.heldJavaItemId();
+        spawn.writeShort(BlockPaletteTranslator.isValidJava188ItemId(heldId) ? heldId : 0);
         if (invisible) {
             spawn.writeByte(0);
             spawn.writeByte(0x20);
@@ -2181,6 +2430,10 @@ public final class PacketBridge {
         if (!session.javaChannel.isActive()) {
             return;
         }
+        Long ownerEid = session.javaUuidOwnerEntityId.get(javaUuid);
+        if (ownerEid == null && !session.activePlayerListUuids.contains(javaUuid)) {
+            return;
+        }
         SkinService.SkinProfile resolved = session.resolvedPlayerSkins.get(javaUuid);
         if (resolved == null || !resolved.hasMojangTextures()) {
             return;
@@ -2197,7 +2450,6 @@ public final class PacketBridge {
                 resolved.mojangTextureValue(), resolved.mojangTextureSignature()
         );
 
-        Long ownerEid = session.javaUuidOwnerEntityId.get(javaUuid);
         BridgeSession.SpawnedPlayerState spawned = ownerEid != null ? session.spawnedRemotePlayers.get(ownerEid) : null;
         if (spawned != null) {
             ByteBuf destroy = session.javaChannel.alloc().buffer(8);
@@ -2526,13 +2778,18 @@ public final class PacketBridge {
             }
             long posKey = entry.getKey();
             BridgeSession.QueuedItemFrameUpdate prevMeta = session.spawnedItemFrameMetadata.get(posKey);
+            boolean keepSpawnNeeded = false;
             if (prevMeta == null) {
-                continue;
+                prevMeta = session.pendingItemFrameUpdates.get(posKey);
+                if (prevMeta == null) {
+                    continue;
+                }
+                keepSpawnNeeded = prevMeta.spawnNeeded();
             }
             ItemStack nextItem = ItemStack.of(358, Math.max(1, prevMeta.frameItem().count()), newJavaMapId & 0x7FFF);
             BridgeSession.QueuedItemFrameUpdate updated = new BridgeSession.QueuedItemFrameUpdate(
                     posKey, prevMeta.frameEid(), prevMeta.bx(), prevMeta.by(), prevMeta.bz(),
-                    prevMeta.javaFacing(), false, nextItem, prevMeta.rotation(), peMapId
+                    prevMeta.javaFacing(), keepSpawnNeeded, nextItem, prevMeta.rotation(), peMapId
             );
             enqueueItemFrameUpdate(session, updated);
         }

@@ -19,6 +19,51 @@ public final class BlockPaletteTranslator {
         }
     }
 
+    private static final boolean[] VALID_JAVA_188_ITEMS = new boolean[2300];
+
+    static {
+        markValidRange(1, 7);
+        markValidRange(12, 25);
+        markValidRange(27, 33);
+        VALID_JAVA_188_ITEMS[35] = true;
+        markValidRange(37, 42);
+        markValidRange(44, 50);
+        markValidRange(52, 54);
+        markValidRange(56, 58);
+        markValidRange(60, 61);
+        markValidRange(65, 67);
+        markValidRange(69, 70);
+        markValidRange(72, 73);
+        markValidRange(76, 82);
+        markValidRange(84, 89);
+        VALID_JAVA_188_ITEMS[91] = true;
+        markValidRange(95, 103);
+        markValidRange(106, 114);
+        VALID_JAVA_188_ITEMS[116] = true;
+        markValidRange(120, 123);
+        VALID_JAVA_188_ITEMS[126] = true;
+        markValidRange(128, 131);
+        markValidRange(133, 139);
+        VALID_JAVA_188_ITEMS[143] = true;
+        markValidRange(145, 148);
+        markValidRange(151, 175);
+        markValidRange(179, 180);
+        markValidRange(182, 192);
+        markValidRange(256, 425);
+        markValidRange(427, 431);
+        markValidRange(2256, 2267);
+    }
+
+    private static void markValidRange(int start, int end) {
+        for (int id = start; id <= end; id++) {
+            VALID_JAVA_188_ITEMS[id] = true;
+        }
+    }
+
+    public static boolean isValidJava188ItemId(int id) {
+        return id > 0 && id < VALID_JAVA_188_ITEMS.length && VALID_JAVA_188_ITEMS[id];
+    }
+
     private final MappedState[] peToJavaBlocks = new MappedState[256];
     private final MappedState[] javaToPe014Blocks = new MappedState[256];
     private final MappedState[] javaToPe015Blocks = new MappedState[256];
@@ -97,13 +142,18 @@ public final class BlockPaletteTranslator {
         javaToPe015Blocks[34] = new MappedState(34, 0, false);   // Piston Arm native in 0.15+
 
         // PE items -> Java 1.8.8 items
-        peToJavaItems.put(457, new MappedState(296, 0, true)); // Beetroot -> Wheat
-        peToJavaItems.put(458, new MappedState(295, 0, true)); // Beetroot Seeds -> Wheat Seeds
-        peToJavaItems.put(459, new MappedState(282, 0, true)); // Beetroot Soup -> Mushroom Stew
-        peToJavaItems.put(416, new MappedState(416, 0, false)); // Horse/Armor/Lead/NameTag parity in 0.15
+        peToJavaItems.put(410, new MappedState(154, 0, false)); // PE Hopper item -> Java Hopper
+        peToJavaItems.put(416, new MappedState(416, 0, false)); // Armor Stand parity in 0.15
         peToJavaItems.put(420, new MappedState(420, 0, false)); // Lead (0.15)
         peToJavaItems.put(421, new MappedState(421, 0, false)); // Name Tag (0.15)
-        peToJavaItems.put(444, new MappedState(288, 0, true)); // Elytra/Future -> Feather
+        peToJavaItems.put(426, new MappedState(399, 0, true));  // PE End Crystal / 426 does not exist in 1.8.8
+        peToJavaItems.put(438, new MappedState(373, 0, true));  // PE Splash Potion -> Potion
+        peToJavaItems.put(439, new MappedState(339, 0, true));  // PE Camera -> Paper
+        peToJavaItems.put(441, new MappedState(373, 0, true));  // PE Lingering Potion -> Potion
+        peToJavaItems.put(444, new MappedState(288, 0, true));  // Elytra/Future -> Feather
+        peToJavaItems.put(457, new MappedState(296, 0, true));  // Beetroot -> Wheat
+        peToJavaItems.put(458, new MappedState(295, 0, true));  // Beetroot Seeds -> Wheat Seeds
+        peToJavaItems.put(459, new MappedState(282, 0, true));  // Beetroot Soup -> Mushroom Stew
 
         // Java 1.8.8 items -> PE 0.14.x/0.15.x items
         javaToPeItems.put(409, new MappedState(331, 0, true)); // Prismarine Shard -> Redstone
@@ -278,17 +328,70 @@ public final class BlockPaletteTranslator {
     }
 
     public MappedState peItemToJava(int peId, int peMeta) {
-        if (peId >= 0 && peId < 256) {
-            return peBlockToJava(peId, peMeta);
+        if (peId <= 0) {
+            return new MappedState(0, 0, false);
         }
-        MappedState override = peToJavaItems.get(peId);
-        if (override != null) {
-            return override;
+        MappedState mapped;
+        if (peId < 256) {
+            mapped = switch (peId) {
+                case 8, 9 -> new MappedState(326, 0, true);           // Water block -> Water Bucket
+                case 10, 11 -> new MappedState(327, 0, true);         // Lava block -> Lava Bucket
+                case 26 -> new MappedState(355, 0, false);            // Bed block -> Bed item
+                case 34, 36, 252 -> new MappedState(33, 0, true);     // Piston head / moving piston -> Piston
+                case 43 -> new MappedState(44, peMeta & 0x07, true);  // Double stone slab -> Stone slab
+                case 51 -> new MappedState(385, 0, true);             // Fire -> Fire Charge
+                case 55 -> new MappedState(331, 0, false);            // Redstone wire -> Redstone
+                case 59, 244 -> new MappedState(296, 0, true);        // Wheat / Beetroot block -> Wheat
+                case 62 -> new MappedState(61, 0, true);              // Lit furnace -> Furnace
+                case 63, 68 -> new MappedState(323, 0, false);        // Sign block -> Sign item
+                case 64 -> new MappedState(324, 0, false);            // Oak door block -> Oak door item
+                case 71 -> new MappedState(330, 0, false);            // Iron door block -> Iron door item
+                case 74 -> new MappedState(73, 0, true);              // Lit redstone ore -> Redstone ore
+                case 75 -> new MappedState(76, 0, true);              // Unlit redstone torch -> Redstone torch
+                case 83 -> new MappedState(338, 0, false);            // Sugar cane block -> Sugar cane item
+                case 90 -> new MappedState(49, 0, true);              // Nether portal -> Obsidian
+                case 92 -> new MappedState(354, 0, false);            // Cake block -> Cake item
+                case 93, 94 -> new MappedState(356, 0, false);        // Repeater block -> Repeater item
+                case 104 -> new MappedState(361, 0, true);            // Pumpkin stem -> Pumpkin seeds
+                case 105 -> new MappedState(362, 0, true);            // Melon stem -> Melon seeds
+                case 115 -> new MappedState(372, 0, false);           // Nether wart block -> Nether wart item
+                case 117 -> new MappedState(379, 0, false);           // Brewing stand block -> Brewing stand item
+                case 118 -> new MappedState(380, 0, false);           // Cauldron block -> Cauldron item
+                case 119 -> new MappedState(120, 0, true);            // End portal -> End portal frame
+                case 124 -> new MappedState(123, 0, true);            // Lit redstone lamp -> Redstone lamp
+                case 125, 157 -> new MappedState(126, peMeta & 0x07, true); // Double wooden slab -> Wooden slab
+                case 127 -> new MappedState(351, 3, true);            // Cocoa pod -> Cocoa beans
+                case 132 -> new MappedState(287, 0, true);            // Tripwire -> String
+                case 140 -> new MappedState(390, 0, false);           // Flower pot block -> Flower pot item
+                case 141 -> new MappedState(391, 0, false);           // Carrot block -> Carrot item
+                case 142 -> new MappedState(392, 0, false);           // Potato block -> Potato item
+                case 144 -> new MappedState(397, peMeta & 0x07, false); // Skull block -> Mob head item
+                case 149, 150 -> new MappedState(404, 0, false);      // Comparator block -> Comparator item
+                case 176, 177 -> new MappedState(425, peMeta & 0x0F, false); // Banner block -> Banner item
+                case 178 -> new MappedState(151, 0, true);            // Inverted daylight sensor -> Daylight sensor
+                case 181 -> new MappedState(182, peMeta & 0x07, true); // Double red sandstone slab -> Red sandstone slab
+                case 193 -> new MappedState(427, 0, false);           // Spruce door block -> item
+                case 194 -> new MappedState(428, 0, false);           // Birch door block -> item
+                case 195 -> new MappedState(429, 0, false);           // Jungle door block -> item
+                case 196 -> new MappedState(430, 0, false);           // Acacia door block -> item
+                case 197 -> new MappedState(431, 0, false);           // Dark oak door block -> item
+                case 199 -> new MappedState(389, 0, false);           // PE Item Frame block -> Java Item Frame item
+                default -> peBlockToJava(peId, peMeta);
+            };
+        } else {
+            MappedState override = peToJavaItems.get(peId);
+            if (override != null) {
+                mapped = override;
+            } else if (isValidJava188ItemId(peId)) {
+                mapped = new MappedState(peId, peMeta, false);
+            } else {
+                mapped = new MappedState(1, 0, true);
+            }
         }
-        if (peId >= 256 && peId <= 431) {
-            return new MappedState(peId, peMeta, false);
+        if (mapped.id() != 0 && !isValidJava188ItemId(mapped.id())) {
+            return new MappedState(1, 0, true);
         }
-        return new MappedState(1, 0, true);
+        return mapped;
     }
 
     public MappedState javaItemToPe(int javaId, int javaMeta) {

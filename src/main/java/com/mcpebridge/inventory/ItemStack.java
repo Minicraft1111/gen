@@ -133,13 +133,16 @@ public final class ItemStack {
             out.writeShort(-1);
             return;
         }
-        out.writeShort(stack.id);
+        int safeId = BlockPaletteTranslator.isValidJava188ItemId(stack.id) ? stack.id : 1;
+        int safeDamage = (safeId == stack.id) ? stack.damage : 0;
+        byte[] safeNbt = (safeId == stack.id) ? stack.nbtData : NO_NBT;
+        out.writeShort(safeId);
         out.writeByte(stack.count);
-        out.writeShort(stack.damage);
-        if (stack.nbtData.length == 0) {
+        out.writeShort(safeDamage);
+        if (safeNbt.length == 0) {
             out.writeByte(0); // TAG_End (no NBT)
         } else {
-            out.writeBytes(stack.nbtData);
+            out.writeBytes(safeNbt);
         }
     }
 

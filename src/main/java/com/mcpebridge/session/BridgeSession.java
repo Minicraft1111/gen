@@ -240,6 +240,9 @@ public final class BridgeSession {
     public volatile float pitch = 0.0f;
     public volatile boolean onGround = true;
     public volatile boolean spawned = false;
+    public volatile boolean enforcePreSpawnOrdering = false;
+    public volatile Boolean moveEntityUsesEyeOffset = null;
+    public final Deque<ByteBuf> preSpawnPePackets = new ConcurrentLinkedDeque<>();
 
     public BridgeSession(
             Channel javaChannel,
@@ -524,6 +527,10 @@ public final class BridgeSession {
         cancelPendingEat();
         cancelPendingPosLook();
         cancelDeliveryFlushTask();
+        ByteBuf buffered;
+        while ((buffered = preSpawnPePackets.pollFirst()) != null) {
+            buffered.release();
+        }
         RakNetClient client = this.rakNetClient;
         if (client != null) {
             client.close(reason);

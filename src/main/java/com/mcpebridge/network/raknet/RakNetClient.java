@@ -18,11 +18,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -31,6 +37,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
@@ -39,7 +46,7 @@ import java.util.zip.Inflater;
 /**
  * Asynchronous multi-core Netty UDP RakNet client supporting MCPE 0.14.x–0.15.10.
  * Manages RakNet 6/7/8 protocol fallback, MTU fragmentation/reassembly, ACK/NACK reliability,
- * 0x8E (p70) and 0xFE (p84) framing, and off-loaded parallel BatchPacket zlib compression/decompression.
+ * 0x8E (p70) and 0xFE (p84) framing, and ordered off-loaded parallel BatchPacket zlib compression/decompression.
  */
 public final class RakNetClient {
 
@@ -54,6 +61,17 @@ public final class RakNetClient {
         HANDSHAKING_2,
         CONNECTING,
         CONNECTED
+    }
+
+    private record RecoveryEntry(byte[] datagram, long sentAtMs) {
+    }
+
+    private record OrderedPendingFrame(int orderIndex, byte[] payload, long arrivedAtMs) {
+    }
+
+    private static final class OrderedChannelState {
+        int expectedOrderIndex = 0;
+        final Map<Integer, OrderedPendingFrame> pending = new HashMap<>();
     }
 
     private final EventLoopGroup eventLoopGroup;
@@ -78,10 +96,20 @@ public final class RakNetClient {
     private final AtomicInteger splitIdCounter = new AtomicInteger(0);
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
-    private final Map<Integer, byte[]> recoveryQueue = new ConcurrentHashMap<>();
+    private final Map<Integer, RecoveryEntry> recoveryQueue = new ConcurrentHashMap<>();
     private final List<Integer> pendingAcks = new ArrayList<>();
     private final List<Integer> pendingNacks = new ArrayList<>();
     private int highestReceivedSeq = -1;
+    private long lastPingSentMs = 0L;
+
+    private final Set<Integer> seenMessageIndices = new HashSet<>();
+    private final Deque<Integer> seenMessageOrder = new ArrayDeque<>();
+    private final Map<Integer, OrderedChannelState> orderedChannels = new HashMap<>();
+
+    private final AtomicLong nextBatchTicket = new AtomicLong(0L);
+    private long nextDeliverTicket = 0L;
+    private final Object deliveryLock = new Object();
+    private final Map<Long, List<byte[]>> completedOrderedPayloads = new ConcurrentHashMap<>();
 
     private final Map<Integer, SplitBuffer> splitAssemblies = new ConcurrentHashMap<>();
     private final CompletableFuture<Void> connectedFuture = new CompletableFuture<>();
@@ -155,13 +183,26 @@ public final class RakNetClient {
             ReferenceCountUtil.release(payload);
             return;
         }
+        final byte[] raw;
         try {
-            byte[] raw = new byte[payload.readableBytes() + 1];
+            raw = new byte[payload.readableBytes() + 1];
             raw[0] = (byte) activeVersion.wrapperByte();
             payload.readBytes(raw, 1, raw.length - 1);
-            sendEncapsulated(raw, RakNetConstants.RELIABILITY_RELIABLE_ORDERED, 0, immediate);
         } finally {
             ReferenceCountUtil.release(payload);
+        }
+        Channel ch = this.channel;
+        if (ch == null || !ch.isActive()) {
+            return;
+        }
+        if (ch.eventLoop().inEventLoop()) {
+            sendEncapsulated(raw, RakNetConstants.RELIABILITY_RELIABLE_ORDERED, 0, immediate);
+        } else {
+            ch.eventLoop().execute(() -> {
+                if (isConnected()) {
+                    sendEncapsulated(raw, RakNetConstants.RELIABILITY_RELIABLE_ORDERED, 0, immediate);
+                }
+            });
         }
     }
 
@@ -217,20 +258,33 @@ public final class RakNetClient {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        if (state == State.CONNECTED && channel != null && channel.isActive()) {
-            sendEncapsulated(new byte[]{(byte) RakNetConstants.ID_DISCONNECTION_NOTIFICATION},
-                    RakNetConstants.RELIABILITY_RELIABLE, 0, true);
-        }
+        Channel ch = this.channel;
+        State prevState = this.state;
         state = State.DISCONNECTED;
         if (tickTask != null) {
             tickTask.cancel(false);
         }
-        if (channel != null) {
-            channel.close();
+        Runnable teardown = () -> {
+            if (prevState == State.CONNECTED && ch != null && ch.isActive()) {
+                sendEncapsulated(new byte[]{(byte) RakNetConstants.ID_DISCONNECTION_NOTIFICATION},
+                        RakNetConstants.RELIABILITY_RELIABLE, 0, true);
+            }
+            if (ch != null) {
+                ch.close();
+            }
+            splitAssemblies.clear();
+            recoveryQueue.clear();
+            completedOrderedPayloads.clear();
+            seenMessageIndices.clear();
+            seenMessageOrder.clear();
+            orderedChannels.clear();
+            disconnectConsumer.accept(reason);
+        };
+        if (ch != null && !ch.eventLoop().inEventLoop()) {
+            ch.eventLoop().execute(teardown);
+        } else {
+            teardown.run();
         }
-        splitAssemblies.clear();
-        recoveryQueue.clear();
-        disconnectConsumer.accept(reason);
     }
 
     private void onTick() {
@@ -247,13 +301,16 @@ public final class RakNetClient {
                 close("MCPE backend RakNet timeout");
                 return;
             }
-            if ((now % 2000L) < 60L) {
+            if (now - lastPingSentMs >= 2000L) {
+                lastPingSentMs = now;
                 sendConnectedPing(now);
             }
         }
 
         flushAckQueue();
         evictStaleSplits(now);
+        evictStaleRecovery(now);
+        flushStalledOrderedChannels(now);
     }
 
     private void flushAckQueue() {
@@ -280,6 +337,36 @@ public final class RakNetClient {
         while (it.hasNext()) {
             if (now - it.next().getValue().createdAt > 10_000L) {
                 it.remove();
+            }
+        }
+    }
+
+    private void evictStaleRecovery(long now) {
+        if (recoveryQueue.isEmpty()) {
+            return;
+        }
+        Iterator<Map.Entry<Integer, RecoveryEntry>> it = recoveryQueue.entrySet().iterator();
+        while (it.hasNext()) {
+            if (now - it.next().getValue().sentAtMs() > 15_000L) {
+                it.remove();
+            }
+        }
+    }
+
+    private void flushStalledOrderedChannels(long now) {
+        for (OrderedChannelState ch : orderedChannels.values()) {
+            if (ch.pending.isEmpty()) {
+                continue;
+            }
+            OrderedPendingFrame oldest = null;
+            for (OrderedPendingFrame f : ch.pending.values()) {
+                if (oldest == null || seqDiff24(f.orderIndex(), oldest.orderIndex()) < 0) {
+                    oldest = f;
+                }
+            }
+            if (oldest != null && now - oldest.arrivedAtMs() > 2500L) {
+                ch.expectedOrderIndex = oldest.orderIndex();
+                drainOrderedChannel(ch);
             }
         }
     }
@@ -398,9 +485,11 @@ public final class RakNetClient {
         buf.writeMediumLE(seq);
         frame.encode(buf);
 
-        byte[] copy = new byte[buf.readableBytes()];
-        buf.getBytes(buf.readerIndex(), copy);
-        recoveryQueue.put(seq, copy);
+        if (frame.reliability >= RakNetConstants.RELIABILITY_RELIABLE) {
+            byte[] copy = new byte[buf.readableBytes()];
+            buf.getBytes(buf.readerIndex(), copy);
+            recoveryQueue.put(seq, new RecoveryEntry(copy, System.currentTimeMillis()));
+        }
 
         channel.writeAndFlush(new DatagramPacket(buf, remoteAddress));
     }
@@ -483,8 +572,9 @@ public final class RakNetClient {
 
             if (packetId == RakNetConstants.ID_NACK) {
                 for (int seq : AcknowledgePacket.decode(buf)) {
-                    byte[] raw = recoveryQueue.get(seq);
-                    if (raw != null) {
+                    RecoveryEntry entry = recoveryQueue.get(seq);
+                    if (entry != null) {
+                        byte[] raw = entry.datagram();
                         ByteBuf resend = ctx.alloc().buffer(raw.length);
                         resend.writeBytes(raw);
                         ctx.writeAndFlush(new DatagramPacket(resend, remoteAddress));
@@ -498,14 +588,19 @@ public final class RakNetClient {
                 synchronized (pendingAcks) {
                     pendingAcks.add(seq);
                 }
-                if (highestReceivedSeq >= 0 && seq > highestReceivedSeq + 1) {
-                    synchronized (pendingNacks) {
-                        for (int missing = highestReceivedSeq + 1; missing < seq; missing++) {
-                            pendingNacks.add(missing);
+                if (highestReceivedSeq >= 0) {
+                    int diff = seqDiff24(seq, highestReceivedSeq);
+                    if (diff > 1 && diff < 1024) {
+                        synchronized (pendingNacks) {
+                            for (int step = 1; step < diff; step++) {
+                                pendingNacks.add((highestReceivedSeq + step) & 0xFFFFFF);
+                            }
                         }
                     }
-                }
-                if (seq > highestReceivedSeq) {
+                    if (diff > 0) {
+                        highestReceivedSeq = seq;
+                    }
+                } else {
                     highestReceivedSeq = seq;
                 }
 
@@ -517,6 +612,14 @@ public final class RakNetClient {
         }
 
         private void handleFrame(EncapsulatedPacket frame) {
+            if (frame.reliability >= RakNetConstants.RELIABILITY_RELIABLE
+                    && frame.reliability != 5
+                    && frame.messageIndex >= 0) {
+                if (!markSeenMessageIndex(frame.messageIndex)) {
+                    return;
+                }
+            }
+
             byte[] complete = frame.payload;
             if (frame.hasSplit) {
                 SplitBuffer assembly = splitAssemblies.computeIfAbsent(
@@ -531,123 +634,182 @@ public final class RakNetClient {
                 return;
             }
 
-            int innerId = complete[0] & 0xFF;
-            if (innerId == RakNetConstants.ID_CONNECTION_REQUEST_ACCEPTED && state == State.CONNECTING) {
-                ByteBuf in = Unpooled.wrappedBuffer(complete, 1, complete.length - 1);
-                try {
-                    skipAddress(in);
-                    in.readUnsignedShort();
-                    for (int i = 0; i < 10 && in.readableBytes() >= 7; i++) {
-                        skipAddress(in);
-                    }
-                    long pingTime = in.readableBytes() >= 8 ? in.readLong() : System.currentTimeMillis();
-                    sendClientHandshake(pingTime);
-                    state = State.CONNECTED;
-                    connectedFuture.complete(null);
-                } finally {
-                    in.release();
-                }
-                return;
-            }
-
-            if (innerId == RakNetConstants.ID_CONNECTED_PING) {
-                ByteBuf in = Unpooled.wrappedBuffer(complete, 1, complete.length - 1);
-                try {
-                    long t = in.readLong();
-                    ByteBuf pong = Unpooled.buffer(17);
-                    try {
-                        pong.writeByte(RakNetConstants.ID_CONNECTED_PONG);
-                        pong.writeLong(t);
-                        pong.writeLong(System.currentTimeMillis());
-                        byte[] raw = new byte[pong.readableBytes()];
-                        pong.readBytes(raw);
-                        sendEncapsulated(raw, RakNetConstants.RELIABILITY_UNRELIABLE, 0, false);
-                    } finally {
-                        pong.release();
-                    }
-                } finally {
-                    in.release();
-                }
-                return;
-            }
-
-            if (innerId == RakNetConstants.ID_DISCONNECTION_NOTIFICATION) {
-                close("Remote MCPE server closed connection");
-                return;
-            }
-
-            // Detect 0x8E (0.14.x p70) vs 0xFE (0.15.x p84) wrapper byte
-            int offset = 0;
-            if (innerId == RakNetConstants.PE_014_WRAPPER_BYTE || innerId == RakNetConstants.PE_015_WRAPPER_BYTE) {
-                PeProtocolVersion detected = PeProtocolVersion.fromWrapperByte(innerId);
-                if (autoDetectWrapper && detected != activeVersion) {
-                    activeVersion = detected;
-                    if (versionDetectedConsumer != null) {
-                        versionDetectedConsumer.accept(detected);
-                    }
-                }
-                offset = 1;
-            }
-            if (offset >= complete.length) {
-                return;
-            }
-            int mcpePacketId = complete[offset] & 0xFF;
-            if (PePacketIds.isBatchPacket(activeVersion, mcpePacketId)) {
-                decodeBatchPacketAsync(complete, offset + 1);
-            } else {
-                ByteBuf pktBuf = Unpooled.wrappedBuffer(complete, offset, complete.length - offset);
-                try {
-                    gamePacketConsumer.accept(pktBuf);
-                } finally {
-                    pktBuf.release();
-                }
-            }
-        }
-
-        private void decodeBatchPacketAsync(byte[] data, int offset) {
-            if (data.length - offset < 4) {
-                return;
-            }
-            int compressedLen = ((data[offset] & 0xFF) << 24)
-                    | ((data[offset + 1] & 0xFF) << 16)
-                    | ((data[offset + 2] & 0xFF) << 8)
-                    | (data[offset + 3] & 0xFF);
-            int payloadStart = offset + 4;
-            int available = Math.min(compressedLen, data.length - payloadStart);
-            if (available <= 0) {
-                return;
-            }
-
-            computeExecutor.execute(() -> {
-                if (closed.get()) {
+            if (frame.reliability == RakNetConstants.RELIABILITY_RELIABLE_ORDERED
+                    && frame.orderIndex >= 0) {
+                OrderedChannelState chState = orderedChannels.computeIfAbsent(
+                        frame.orderChannel, k -> new OrderedChannelState());
+                int diff = seqDiff24(frame.orderIndex, chState.expectedOrderIndex);
+                if (diff < 0) {
                     return;
                 }
+                if (diff == 0) {
+                    dispatchOrderedCompletePayload(complete);
+                    chState.expectedOrderIndex = (chState.expectedOrderIndex + 1) & 0xFFFFFF;
+                    drainOrderedChannel(chState);
+                } else if (diff < 4096) {
+                    chState.pending.putIfAbsent(frame.orderIndex,
+                            new OrderedPendingFrame(frame.orderIndex, complete, System.currentTimeMillis()));
+                }
+                return;
+            }
+
+            dispatchOrderedCompletePayload(complete);
+        }
+
+        private boolean markSeenMessageIndex(int msgIdx) {
+            if (!seenMessageIndices.add(msgIdx)) {
+                return false;
+            }
+            seenMessageOrder.addLast(msgIdx);
+            while (seenMessageOrder.size() > 8192) {
+                Integer old = seenMessageOrder.pollFirst();
+                if (old != null) {
+                    seenMessageIndices.remove(old);
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            LOG.error("RakNet UDP exception: {}", cause.getMessage());
+            close("RakNet transport error: " + cause.getMessage());
+        }
+    }
+
+    private void drainOrderedChannel(OrderedChannelState chState) {
+        while (true) {
+            OrderedPendingFrame next = chState.pending.remove(chState.expectedOrderIndex);
+            if (next == null) {
+                break;
+            }
+            dispatchOrderedCompletePayload(next.payload());
+            chState.expectedOrderIndex = (chState.expectedOrderIndex + 1) & 0xFFFFFF;
+        }
+    }
+
+    private void dispatchOrderedCompletePayload(byte[] complete) {
+        if (complete.length == 0) {
+            return;
+        }
+        int innerId = complete[0] & 0xFF;
+        if (innerId == RakNetConstants.ID_CONNECTION_REQUEST_ACCEPTED && state == State.CONNECTING) {
+            ByteBuf in = Unpooled.wrappedBuffer(complete, 1, complete.length - 1);
+            try {
+                skipAddress(in);
+                in.readUnsignedShort();
+                for (int i = 0; i < 10 && in.readableBytes() >= 7; i++) {
+                    skipAddress(in);
+                }
+                long pingTime = in.readableBytes() >= 8 ? in.readLong() : System.currentTimeMillis();
+                sendClientHandshake(pingTime);
+                state = State.CONNECTED;
+                connectedFuture.complete(null);
+            } finally {
+                in.release();
+            }
+            return;
+        }
+
+        if (innerId == RakNetConstants.ID_CONNECTED_PING) {
+            ByteBuf in = Unpooled.wrappedBuffer(complete, 1, complete.length - 1);
+            try {
+                long t = in.readLong();
+                ByteBuf pong = Unpooled.buffer(17);
+                try {
+                    pong.writeByte(RakNetConstants.ID_CONNECTED_PONG);
+                    pong.writeLong(t);
+                    pong.writeLong(System.currentTimeMillis());
+                    byte[] raw = new byte[pong.readableBytes()];
+                    pong.readBytes(raw);
+                    sendEncapsulated(raw, RakNetConstants.RELIABILITY_UNRELIABLE, 0, false);
+                } finally {
+                    pong.release();
+                }
+            } finally {
+                in.release();
+            }
+            return;
+        }
+
+        if (innerId == RakNetConstants.ID_DISCONNECTION_NOTIFICATION) {
+            close("Remote MCPE server closed connection");
+            return;
+        }
+
+        // Detect 0x8E (0.14.x p70) vs 0xFE (0.15.x p84) wrapper byte
+        int offset = 0;
+        if (innerId == RakNetConstants.PE_014_WRAPPER_BYTE || innerId == RakNetConstants.PE_015_WRAPPER_BYTE) {
+            PeProtocolVersion detected = PeProtocolVersion.fromWrapperByte(innerId);
+            if (autoDetectWrapper && detected != activeVersion) {
+                activeVersion = detected;
+                if (versionDetectedConsumer != null) {
+                    versionDetectedConsumer.accept(detected);
+                }
+            }
+            offset = 1;
+        }
+        if (offset >= complete.length) {
+            return;
+        }
+        int mcpePacketId = complete[offset] & 0xFF;
+        final long ticket = nextBatchTicket.getAndIncrement();
+        if (PePacketIds.isBatchPacket(activeVersion, mcpePacketId)) {
+            decodeBatchPacketAsync(ticket, complete, offset + 1);
+        } else {
+            byte[] single = Arrays.copyOfRange(complete, offset, complete.length);
+            completedOrderedPayloads.put(ticket, Collections.singletonList(single));
+            drainCompletedOrderedPayloads();
+        }
+    }
+
+    private void decodeBatchPacketAsync(long ticket, byte[] data, int offset) {
+        if (data.length - offset < 4) {
+            completedOrderedPayloads.put(ticket, Collections.emptyList());
+            drainCompletedOrderedPayloads();
+            return;
+        }
+        int compressedLen = ((data[offset] & 0xFF) << 24)
+                | ((data[offset + 1] & 0xFF) << 16)
+                | ((data[offset + 2] & 0xFF) << 8)
+                | (data[offset + 3] & 0xFF);
+        int payloadStart = offset + 4;
+        int available = Math.min(compressedLen, data.length - payloadStart);
+        if (available <= 0) {
+            completedOrderedPayloads.put(ticket, Collections.emptyList());
+            drainCompletedOrderedPayloads();
+            return;
+        }
+
+        computeExecutor.execute(() -> {
+            if (closed.get()) {
+                completedOrderedPayloads.put(ticket, Collections.emptyList());
+                drainCompletedOrderedPayloads();
+                return;
+            }
+            List<byte[]> decodedPackets = new ArrayList<>();
+            try {
                 Inflater inflater = THREAD_INFLATER.get();
                 inflater.reset();
                 byte[] inflated;
+                inflater.setInput(data, payloadStart, available);
+                byte[] chunk = new byte[16384];
+                ByteBuf out = Unpooled.buffer(32768);
                 try {
-                    inflater.setInput(data, payloadStart, available);
-                    byte[] chunk = new byte[16384];
-                    ByteBuf out = Unpooled.buffer(32768);
-                    try {
-                        while (!inflater.finished()) {
-                            int n = inflater.inflate(chunk);
-                            if (n == 0) {
-                                if (inflater.needsInput() || inflater.needsDictionary()) {
-                                    break;
-                                }
-                            } else {
-                                out.writeBytes(chunk, 0, n);
+                    while (!inflater.finished()) {
+                        int n = inflater.inflate(chunk);
+                        if (n == 0) {
+                            if (inflater.needsInput() || inflater.needsDictionary()) {
+                                break;
                             }
+                        } else {
+                            out.writeBytes(chunk, 0, n);
                         }
-                        inflated = new byte[out.readableBytes()];
-                        out.readBytes(inflated);
-                    } finally {
-                        out.release();
                     }
-                } catch (DataFormatException e) {
-                    LOG.warn("Failed to inflate MCPE BatchPacket: {}", e.getMessage());
-                    return;
+                    inflated = new byte[out.readableBytes()];
+                    out.readBytes(inflated);
+                } finally {
+                    out.release();
                 }
 
                 int pos = 0;
@@ -660,22 +822,44 @@ public final class RakNetClient {
                     if (pkLen <= 0 || pos + pkLen > inflated.length) {
                         break;
                     }
-                    ByteBuf single = Unpooled.wrappedBuffer(inflated, pos, pkLen);
+                    decodedPackets.add(Arrays.copyOfRange(inflated, pos, pos + pkLen));
+                    pos += pkLen;
+                }
+            } catch (DataFormatException e) {
+                LOG.warn("Failed to inflate MCPE BatchPacket: {}", e.getMessage());
+            } finally {
+                completedOrderedPayloads.put(ticket, decodedPackets);
+                drainCompletedOrderedPayloads();
+            }
+        });
+    }
+
+    private void drainCompletedOrderedPayloads() {
+        synchronized (deliveryLock) {
+            while (!closed.get()) {
+                List<byte[]> packets = completedOrderedPayloads.remove(nextDeliverTicket);
+                if (packets == null) {
+                    break;
+                }
+                nextDeliverTicket++;
+                for (byte[] pktBytes : packets) {
+                    if (pktBytes.length == 0) {
+                        continue;
+                    }
+                    ByteBuf single = Unpooled.wrappedBuffer(pktBytes);
                     try {
                         gamePacketConsumer.accept(single);
                     } finally {
                         single.release();
                     }
-                    pos += pkLen;
                 }
-            });
+            }
         }
+    }
 
-        @Override
-        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-            LOG.error("RakNet UDP exception: {}", cause.getMessage());
-            close("RakNet transport error: " + cause.getMessage());
-        }
+    private static int seqDiff24(int a, int b) {
+        int diff = (a - b) & 0xFFFFFF;
+        return (diff & 0x800000) != 0 ? (diff - 0x1000000) : diff;
     }
 
     private static final class SplitBuffer {

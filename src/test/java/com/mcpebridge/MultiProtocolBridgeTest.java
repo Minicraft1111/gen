@@ -1461,6 +1461,480 @@ class MultiProtocolBridgeTest {
         }
     }
 
+    @Test
+    void guaranteesEveryTranslatedPeItemIsValidJava188ItemId() {
+        BlockPaletteTranslator blocks = BlockPaletteTranslator.createDefault();
+
+        assertEquals(0, blocks.peItemToJava(0, 0).id());
+        assertEquals(126, blocks.peItemToJava(125, 2).id());
+        assertEquals(126, blocks.peItemToJava(157, 2).id());
+        assertEquals(389, blocks.peItemToJava(199, 0).id());
+        assertEquals(0, blocks.peBlockToJava(199, 2).id());
+        assertEquals(397, blocks.peItemToJava(144, 3).id());
+        assertEquals(323, blocks.peItemToJava(63, 0).id());
+        assertEquals(324, blocks.peItemToJava(64, 0).id());
+        assertEquals(154, blocks.peItemToJava(410, 0).id());
+        assertEquals(296, blocks.peItemToJava(244, 0).id());
+        assertEquals(33, blocks.peItemToJava(252, 0).id());
+        assertTrue(BlockPaletteTranslator.isValidJava188ItemId(blocks.peItemToJava(426, 0).id()));
+        assertFalse(BlockPaletteTranslator.isValidJava188ItemId(426));
+        assertFalse(BlockPaletteTranslator.isValidJava188ItemId(125));
+        assertFalse(BlockPaletteTranslator.isValidJava188ItemId(199));
+        assertFalse(BlockPaletteTranslator.isValidJava188ItemId(0));
+
+        for (int peId = 1; peId <= 600; peId++) {
+            BlockPaletteTranslator.MappedState mapped = blocks.peItemToJava(peId, 2);
+            assertTrue(BlockPaletteTranslator.isValidJava188ItemId(mapped.id()),
+                    "PE item " + peId + " produced invalid Java 1.8.8 item ID " + mapped.id());
+        }
+        for (int discId = 2256; discId <= 2267; discId++) {
+            BlockPaletteTranslator.MappedState mapped = blocks.peItemToJava(discId, 0);
+            assertEquals(discId, mapped.id());
+            assertTrue(BlockPaletteTranslator.isValidJava188ItemId(mapped.id()));
+        }
+
+        // Defense-in-depth in writeJavaSlot for raw invalid item IDs
+        ByteBuf rawSlot = Unpooled.buffer();
+        try {
+            ItemStack.writeJavaSlot(rawSlot, ItemStack.of(426, 1, 0));
+            ItemStack readBack = ItemStack.readJavaSlot(rawSlot);
+            assertTrue(BlockPaletteTranslator.isValidJava188ItemId(readBack.id()));
+            assertNotEquals(426, readBack.id());
+        } finally {
+            rawSlot.release();
+        }
+    }
+
+    @Test
+    void sanitizesItemFrameNonMapBlockItemsAndBuffersPreSpawnPackets() {
+        BlockPaletteTranslator blocks = BlockPaletteTranslator.createDefault();
+        ProxyConfig cfg = ProxyConfig.load(new String[0]);
+        EmbeddedChannel fakeJava = new EmbeddedChannel();
+        BridgeSession session = new BridgeSession(fakeJava, cfg, blocks, RecipeRegistry.createDefault());
+        session.enforcePreSpawnOrdering = true;
+
+        try {
+            // 1. Packet sent before START_GAME must be queued until JOIN_GAME is emitted
+            ByteBuf earlyTime = Unpooled.buffer();
+            earlyTime.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.SET_TIME));
+            earlyTime.writeInt(6000);
+            PacketBridge.handlePePacket(session, earlyTime);
+            earlyTime.release();
+            assertNull(fakeJava.readOutbound(), "Packets before START_GAME must be buffered until JOIN_GAME");
+
+            // 2. START_GAME with PE End dimension (2 -> Java 1) releases JOIN_GAME first, then queued packets
+            ByteBuf startGame = Unpooled.buffer();
+            startGame.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.START_GAME));
+            startGame.writeInt(123);
+            startGame.writeByte(2); // PE End dimension
+            startGame.writeInt(1);
+            startGame.writeInt(0);
+            startGame.writeLong(10L);
+            startGame.writeInt(0);
+            startGame.writeInt(64);
+            startGame.writeInt(0);
+            startGame.writeFloat(0f);
+            startGame.writeFloat(64f);
+            startGame.writeFloat(0f);
+            PacketBridge.handlePePacket(session, startGame);
+            startGame.release();
+
+            ByteBuf joinPkt = fakeJava.readOutbound();
+            assertNotNull(joinPkt);
+            try {
+                assertEquals(JavaPacketIds.PLAY_CB_JOIN_GAME, JavaVarIntCodec.readVarInt(joinPkt));
+                joinPkt.readInt(); // eid
+                joinPkt.readUnsignedByte(); // gm
+                assertEquals(1, joinPkt.readByte(), "PE dimension 2 must normalize to Java dimension 1");
+            } finally {
+                joinPkt.release();
+            }
+
+            List<Integer> postStartIds = drainJavaPacketIds(fakeJava);
+            assertTrue(postStartIds.contains(JavaPacketIds.PLAY_CB_TIME_UPDATE),
+                    "Buffered SET_TIME must drain after START_GAME emits JOIN_GAME");
+
+            // 3. Cache chunk (0,0) and send ItemFrame BlockEntityData carrying invalid 1.8.8 item IDs (157, 426, 199)
+            byte[][] ids = new byte[8][];
+            byte[][] metas = new byte[8][];
+            ids[4] = new byte[4096];
+            metas[4] = new byte[2048];
+            session.cacheChunkBlocks(0, 0, ids, metas);
+
+            int[] unsafePeItems = {125, 157, 199, 426, 144, 63};
+            for (int i = 0; i < unsafePeItems.length; i++) {
+                int bx = i + 1;
+                ByteBuf bePkt = Unpooled.buffer();
+                bePkt.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.BLOCK_ENTITY_DATA));
+                bePkt.writeInt(bx);
+                bePkt.writeInt(64);
+                bePkt.writeInt(3);
+                bePkt.writeByte(10);
+                bePkt.writeShortLE(0);
+                writeLeStringTag(bePkt, "id", "ItemFrame");
+                writeLeIntTag(bePkt, "x", bx);
+                writeLeIntTag(bePkt, "y", 64);
+                writeLeIntTag(bePkt, "z", 3);
+                bePkt.writeByte(10);
+                writeLeStringRaw(bePkt, "Item");
+                writeLeShortTag(bePkt, "id", unsafePeItems[i]);
+                bePkt.writeByte(1);
+                writeLeStringRaw(bePkt, "Count");
+                bePkt.writeByte(1);
+                writeLeShortTag(bePkt, "Damage", 0);
+                bePkt.writeByte(0);
+                bePkt.writeByte(0);
+                PacketBridge.handlePePacket(session, bePkt);
+                bePkt.release();
+            }
+
+            PacketBridge.flushAllQueuedDeliveriesForTest(session);
+            int metaCount = 0;
+            ByteBuf out;
+            while ((out = fakeJava.readOutbound()) != null) {
+                try {
+                    int pktId = JavaVarIntCodec.readVarInt(out);
+                    if (pktId == JavaPacketIds.PLAY_CB_ENTITY_METADATA) {
+                        JavaVarIntCodec.readVarInt(out); // eid
+                        int header = out.readUnsignedByte();
+                        assertEquals((5 << 5) | 8, header);
+                        ItemStack slotItem = ItemStack.readJavaSlot(out);
+                        assertFalse(slotItem.isEmpty());
+                        assertTrue(BlockPaletteTranslator.isValidJava188ItemId(slotItem.id()),
+                                "ItemFrame slot must only contain valid Java 1.8.8 item IDs, got " + slotItem.id());
+                        metaCount++;
+                    }
+                } finally {
+                    out.release();
+                }
+            }
+            assertEquals(unsafePeItems.length, metaCount);
+        } finally {
+            session.closeAll("test end");
+            fakeJava.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void preventsSpawnFallWithFloat32EyeOffsetChunkFootprintAndSurfaceCollisionLift() {
+        BlockPaletteTranslator blocks = BlockPaletteTranslator.createDefault();
+        ProxyConfig cfg = ProxyConfig.load(new String[0]);
+        EmbeddedChannel fakeJava = new EmbeddedChannel();
+        BridgeSession session = new BridgeSession(fakeJava, cfg, blocks, RecipeRegistry.createDefault());
+        session.username = "SurfaceTester";
+
+        try {
+            // 1. Float32 (double + 1.62f) - 1.62d loss check: (float)(100.0 + 1.62) - 1.62 = 99.999995 < 100.0 previously
+            float encodedEyeY = (float) (100.0 + 1.62);
+            double resolvedFeet = PacketBridge.peEyeToFeetY(encodedEyeY);
+            assertTrue(resolvedFeet >= 100.0,
+                    "peEyeToFeetY must never drop feet below block top Y=100 due to float32 precision (" + resolvedFeet + ")");
+
+            // 2. PocketMine initial login: START_GAME -> RESPAWN (doFirstSpawn) -> MOVE_PLAYER (self) at chunk boundary
+            // Spawn at (15.8, 64.9375, 5.5) sits on PE Grass Path (198) in both chunk (0,0) and chunk (1,0)
+            ByteBuf startGame = Unpooled.buffer();
+            startGame.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.START_GAME));
+            startGame.writeInt(123);
+            startGame.writeByte(0);
+            startGame.writeInt(1);
+            startGame.writeInt(0);
+            startGame.writeLong(10L);
+            startGame.writeInt(15);
+            startGame.writeInt(65);
+            startGame.writeInt(5);
+            startGame.writeFloat(15.8f);
+            startGame.writeFloat(64.9375f);
+            startGame.writeFloat(5.5f);
+            PacketBridge.handlePePacket(session, startGame);
+            startGame.release();
+
+            // PocketMine doFirstSpawn() emits RespawnPacket before chunks finish arriving
+            ByteBuf firstRespawn = Unpooled.buffer();
+            firstRespawn.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.RESPAWN));
+            firstRespawn.writeFloat(15.8f);
+            firstRespawn.writeFloat(64.9375f);
+            firstRespawn.writeFloat(5.5f);
+            PacketBridge.handlePePacket(session, firstRespawn);
+            firstRespawn.release();
+
+            assertTrue(session.pendingInitialPosLook,
+                    "Initial doFirstSpawn RESPAWN must keep holding PlayerPosLook until spawn footprint chunks arrive");
+
+            ByteBuf selfMove = Unpooled.buffer();
+            selfMove.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.MOVE_PLAYER));
+            selfMove.writeLong(10L);
+            selfMove.writeFloat(15.8f);
+            selfMove.writeFloat((float) (64.9375 + 1.62));
+            selfMove.writeFloat(5.5f);
+            selfMove.writeFloat(0f);
+            selfMove.writeFloat(0f);
+            selfMove.writeFloat(0f);
+            PacketBridge.handlePePacket(session, selfMove);
+            selfMove.release();
+            assertTrue(session.pendingInitialPosLook,
+                    "MOVE_PLAYER during initial join must not bypass spawn chunk footprint wait");
+
+            // Deliver 4 unrelated chunks and verify PlayerPosLook is STILL held
+            byte[] emptyLayered = new byte[32768 + 16384 + 16384 + 16384 + 256 + 1024];
+            for (int cx = 2; cx <= 5; cx++) {
+                ByteBuf chunk = Unpooled.buffer();
+                chunk.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.FULL_CHUNK_DATA));
+                chunk.writeInt(cx);
+                chunk.writeInt(0);
+                chunk.writeByte(ChunkTranslator.ORDER_LAYERED);
+                chunk.writeInt(emptyLayered.length);
+                chunk.writeBytes(emptyLayered);
+                PacketBridge.handlePePacket(session, chunk);
+                chunk.release();
+            }
+            waitForChunkDelivery(fakeJava, () -> session.chunksDelivered >= 4);
+            assertFalse(drainJavaPacketIds(fakeJava).contains(JavaPacketIds.PLAY_CB_PLAYER_POS_LOOK),
+                    "Non-spawn chunks must never release PlayerPosLook prematurely");
+            assertTrue(session.pendingInitialPosLook);
+
+            // Cache chunk (0,0) and (1,0) with PE Grass Path (198 -> Java Grass Block 2) at y=64; chunk (0,0) alone is insufficient
+            byte[] pathChunk0 = new byte[32768 + 16384 + 16384 + 16384 + 256 + 1024];
+            pathChunk0[(15 << 11) | (5 << 7) | 64] = (byte) 198;
+            ByteBuf chunk00 = Unpooled.buffer();
+            chunk00.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.FULL_CHUNK_DATA));
+            chunk00.writeInt(0);
+            chunk00.writeInt(0);
+            chunk00.writeByte(ChunkTranslator.ORDER_COLUMNS);
+            chunk00.writeInt(pathChunk0.length);
+            chunk00.writeBytes(pathChunk0);
+            PacketBridge.handlePePacket(session, chunk00);
+            chunk00.release();
+            waitForChunkDelivery(fakeJava, () -> session.isChunkCached(0, 0));
+            assertTrue(session.pendingInitialPosLook,
+                    "Footprint crossing chunk border (0,0)/(1,0) must wait for neighbor chunk (1,0)");
+
+            // Deliver chunk (1,0) -> releases PlayerPosLook AND lifts y from 64.9375 to Java Grass top 65.0
+            byte[] pathChunk1 = new byte[32768 + 16384 + 16384 + 16384 + 256 + 1024];
+            pathChunk1[(0 << 11) | (5 << 7) | 64] = (byte) 198;
+            ByteBuf chunk10 = Unpooled.buffer();
+            chunk10.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.FULL_CHUNK_DATA));
+            chunk10.writeInt(1);
+            chunk10.writeInt(0);
+            chunk10.writeByte(ChunkTranslator.ORDER_COLUMNS);
+            chunk10.writeInt(pathChunk1.length);
+            chunk10.writeBytes(pathChunk1);
+            PacketBridge.handlePePacket(session, chunk10);
+            chunk10.release();
+            waitForChunkDelivery(fakeJava, () -> !session.pendingInitialPosLook);
+
+            assertFalse(session.pendingInitialPosLook);
+            double emittedY = Double.NaN;
+            ByteBuf out;
+            while ((out = fakeJava.readOutbound()) != null) {
+                try {
+                    if (JavaVarIntCodec.readVarInt(out) == JavaPacketIds.PLAY_CB_PLAYER_POS_LOOK) {
+                        out.readDouble();
+                        emittedY = out.readDouble();
+                    }
+                } finally {
+                    out.release();
+                }
+            }
+            assertEquals(65.0, emittedY, 1e-6,
+                    "Spawn clipped inside PE Grass Path (198 -> Java Grass 2) must lift cleanly to 65.0");
+
+            // 3. Verify ceiling safety: if y=65 has solid stone ceiling, adjustSpawnYAboveCachedSurface must NOT boost player into it
+            session.updateCachedBlock(15, 65, 5, 1, 0);
+            session.y = 64.5;
+            PacketBridge.adjustSpawnYAboveCachedSurface(session);
+            assertEquals(64.5, session.y, 1e-6, "Must not lift player into low solid block above");
+
+            // 4. Verify subsequent cached MOVE_PLAYER at float32(100.0 + 1.62) emits >= 100.0
+            session.updateCachedBlock(15, 99, 5, 1, 0);
+            ByteBuf move100 = Unpooled.buffer();
+            move100.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.MOVE_PLAYER));
+            move100.writeLong(10L);
+            move100.writeFloat(15.5f);
+            move100.writeFloat(encodedEyeY);
+            move100.writeFloat(5.5f);
+            move100.writeFloat(0f);
+            move100.writeFloat(0f);
+            move100.writeFloat(0f);
+            PacketBridge.handlePePacket(session, move100);
+            move100.release();
+
+            double movedY = Double.NaN;
+            while ((out = fakeJava.readOutbound()) != null) {
+                try {
+                    if (JavaVarIntCodec.readVarInt(out) == JavaPacketIds.PLAY_CB_PLAYER_POS_LOOK) {
+                        out.readDouble();
+                        movedY = out.readDouble();
+                    }
+                } finally {
+                    out.release();
+                }
+            }
+            assertTrue(movedY >= 100.0, "MOVE_PLAYER float32 eye offset must stay >= 100.0 (" + movedY + ")");
+        } finally {
+            session.closeAll("test end");
+            fakeJava.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void keepsHumanNpcsVisibleAcrossMoveEntityAndSelfEntityRemovalGuards() {
+        BlockPaletteTranslator blocks = BlockPaletteTranslator.createDefault();
+        ProxyConfig cfg014 = ProxyConfig.load(new String[]{"--pe-version", "0.14.3"});
+        EmbeddedChannel fakeJava = new EmbeddedChannel();
+        BridgeSession session = new BridgeSession(fakeJava, cfg014, blocks, RecipeRegistry.createDefault());
+        session.entityId = 10L;
+
+        try {
+            // 1. PocketMine 0.14 Human NPC spawned via ADD_PLAYER at feet Y = 64.0
+            UUID npcUuid = UUID.randomUUID();
+            ByteBuf addNpc = Unpooled.buffer();
+            addNpc.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.ADD_PLAYER));
+            addNpc.writeLong(npcUuid.getMostSignificantBits());
+            addNpc.writeLong(npcUuid.getLeastSignificantBits());
+            writePeString(addNpc, "LobbyNPC");
+            addNpc.writeLong(800L);
+            addNpc.writeFloat(10.0f);
+            addNpc.writeFloat(64.0f);
+            addNpc.writeFloat(10.0f);
+            for (int i = 0; i < 6; i++) addNpc.writeFloat(0f);
+            ItemStack.writePeSlot(addNpc, ItemStack.EMPTY);
+            addNpc.writeByte(0x7F);
+            PacketBridge.handlePePacket(session, addNpc);
+            addNpc.release();
+            drainJavaPacketIds(fakeJava);
+
+            // 2. PocketMine 0.14 MOVE_ENTITY (0x9C) sends feet Y = 64.0 -> must calibrate FALSE and NOT subtract 1.62
+            ByteBuf moveNpc = Unpooled.buffer();
+            moveNpc.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.MOVE_ENTITY));
+            moveNpc.writeInt(1);
+            moveNpc.writeLong(800L);
+            moveNpc.writeFloat(10.5f);
+            moveNpc.writeFloat(64.0f);
+            moveNpc.writeFloat(10.2f);
+            moveNpc.writeFloat(45f);
+            moveNpc.writeFloat(45f);
+            moveNpc.writeFloat(0f);
+            PacketBridge.handlePePacket(session, moveNpc);
+            moveNpc.release();
+
+            assertEquals(Boolean.FALSE, session.moveEntityUsesEyeOffset);
+            int teleportY = -1;
+            ByteBuf out;
+            while ((out = fakeJava.readOutbound()) != null) {
+                try {
+                    if (JavaVarIntCodec.readVarInt(out) == JavaPacketIds.PLAY_CB_ENTITY_TELEPORT) {
+                        assertEquals(800, JavaVarIntCodec.readVarInt(out));
+                        out.readInt(); // x
+                        teleportY = out.readInt();
+                    }
+                } finally {
+                    out.release();
+                }
+            }
+            assertEquals((int) Math.floor(64.0 * 32.0), teleportY,
+                    "0.14 Human NPC MoveEntity must stay at Y=64.0 (2048), never sink by -1.62 into the floor");
+
+            // 3. REMOVE_ENTITY referencing local session.entityId or 0 must be ignored
+            ByteBuf selfRemove = Unpooled.buffer();
+            selfRemove.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.REMOVE_ENTITY));
+            selfRemove.writeLong(10L);
+            PacketBridge.handlePePacket(session, selfRemove);
+            selfRemove.release();
+            assertTrue(drainJavaPacketIds(fakeJava).isEmpty(), "Self entityId removal must be ignored");
+
+            // 4. REMOVE_ENTITY for NPC 800 destroys Java entity and cleans skin refresh tracking
+            UUID npcJavaUuid = session.entityToJavaUuid.get(800L);
+            assertNotNull(npcJavaUuid);
+            session.skinLookupInFlight.add(npcJavaUuid);
+            session.pendingSkinRefreshSet.add(npcJavaUuid);
+
+            ByteBuf removeNpc = Unpooled.buffer();
+            removeNpc.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_14, LogicalPacket.REMOVE_ENTITY));
+            removeNpc.writeLong(800L);
+            PacketBridge.handlePePacket(session, removeNpc);
+            removeNpc.release();
+
+            List<Integer> remIds = drainJavaPacketIds(fakeJava);
+            assertTrue(remIds.contains(JavaPacketIds.PLAY_CB_DESTROY_ENTITIES));
+            assertFalse(session.spawnedRemotePlayers.containsKey(800L));
+            assertFalse(session.trackedEntities.containsKey(800L));
+            assertFalse(session.skinLookupInFlight.contains(npcJavaUuid));
+            assertFalse(session.pendingSkinRefreshSet.contains(npcJavaUuid));
+        } finally {
+            session.closeAll("test end");
+            fakeJava.finishAndReleaseAll();
+        }
+
+        // 5. Verify separate 0.15 eye-offset server session calibrates moveEntityUsesEyeOffset = TRUE
+        ProxyConfig cfg015 = ProxyConfig.load(new String[]{"--pe-version", "0.15.10"});
+        EmbeddedChannel fakeJava015 = new EmbeddedChannel();
+        BridgeSession session015 = new BridgeSession(fakeJava015, cfg015, blocks, RecipeRegistry.createDefault());
+        session015.entityId = 11L;
+        try {
+            UUID pUuid = UUID.randomUUID();
+            ByteBuf addP = Unpooled.buffer();
+            addP.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_15, LogicalPacket.ADD_PLAYER));
+            addP.writeLong(pUuid.getMostSignificantBits());
+            addP.writeLong(pUuid.getLeastSignificantBits());
+            writePeString(addP, "EyeNpc");
+            addP.writeLong(802L);
+            addP.writeFloat(10.0f);
+            addP.writeFloat(64.0f);
+            addP.writeFloat(10.0f);
+            for (int i = 0; i < 6; i++) addP.writeFloat(0f);
+            ItemStack.writePeSlot(addP, ItemStack.EMPTY);
+            addP.writeByte(0x7F);
+            PacketBridge.handlePePacket(session015, addP);
+            addP.release();
+            drainJavaPacketIds(fakeJava015);
+
+            ByteBuf moveEye = Unpooled.buffer();
+            moveEye.writeByte(PePacketIds.wireId(PeProtocolVersion.MCPE_0_15, LogicalPacket.MOVE_ENTITY));
+            moveEye.writeLong(802L);
+            moveEye.writeFloat(10.5f);
+            moveEye.writeFloat(65.62f);
+            moveEye.writeFloat(10.2f);
+            moveEye.writeByte(0);
+            moveEye.writeByte(0);
+            moveEye.writeByte(0);
+            PacketBridge.handlePePacket(session015, moveEye);
+            moveEye.release();
+
+            assertEquals(Boolean.TRUE, session015.moveEntityUsesEyeOffset);
+            int teleportY = -1;
+            ByteBuf out;
+            while ((out = fakeJava015.readOutbound()) != null) {
+                try {
+                    if (JavaVarIntCodec.readVarInt(out) == JavaPacketIds.PLAY_CB_ENTITY_TELEPORT) {
+                        assertEquals(802, JavaVarIntCodec.readVarInt(out));
+                        out.readInt(); // x
+                        teleportY = out.readInt();
+                    }
+                } finally {
+                    out.release();
+                }
+            }
+            assertEquals((int) Math.floor(64.0 * 32.0), teleportY);
+        } finally {
+            session015.closeAll("test end");
+            fakeJava015.finishAndReleaseAll();
+        }
+    }
+
+    private static void waitForChunkDelivery(EmbeddedChannel fakeJava, java.util.function.BooleanSupplier condition) {
+        long deadline = System.currentTimeMillis() + 2000L;
+        while (!condition.getAsBoolean() && System.currentTimeMillis() < deadline) {
+            fakeJava.runPendingTasks();
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        fakeJava.runPendingTasks();
+    }
+
     private static void sendJavaClick(BridgeSession session, int winId, int slot, int btn, int mode) {
         ByteBuf click = Unpooled.buffer();
         try {
