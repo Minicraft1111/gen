@@ -120,11 +120,7 @@ public final class PacketBridge {
             case START_GAME -> {
                 in.readInt(); // seed
                 int rawDimension = in.readByte();
-                int dimension = switch (rawDimension) {
-                    case -1 -> -1;
-                    case 1, 2 -> 1;
-                    default -> 0;
-                };
+                int dimension = normalizePeDimension(rawDimension);
                 in.readInt(); // generator
                 int gamemode = in.readInt() & 0x03;
                 long eid = in.readLong();
@@ -135,7 +131,25 @@ public final class PacketBridge {
                 float py = in.readFloat(); // PocketMine StartGamePacket::y is FEET Y
                 float pz = in.readFloat();
 
+                if (session.spawned) {
+                    List<UUID> staleTab = new ArrayList<>(session.activePlayerListUuids);
+                    for (UUID u : staleTab) {
+                        if (!u.equals(session.uuid)) {
+                            sendJavaPlayerListRemove(session, u);
+                        }
+                    }
+                    session.realPlayerRawUuids.clear();
+                    session.realPlayerJavaUuids.clear();
+                    session.playerListProfiles.clear();
+                    session.playerDisplayNames.clear();
+                    session.resolvedPlayerSkins.clear();
+                    session.lastSentPlayerTextureValue.clear();
+                    session.activeSelfEffects.clear();
+                    session.resetWorldState(true);
+                }
+
                 session.entityId = eid;
+                int javaSelfEid = session.resolveJavaEntityId(eid);
                 session.baseGamemode = gamemode;
                 session.gamemode = gamemode;
                 session.allowFlight = (gamemode == 1 || gamemode == 3);
@@ -151,7 +165,7 @@ public final class PacketBridge {
                 // 1. Java Join Game (0x01)
                 ByteBuf join = alloc.buffer(32);
                 JavaVarIntCodec.writeVarInt(join, JavaPacketIds.PLAY_CB_JOIN_GAME);
-                join.writeInt((int) eid);
+                join.writeInt(javaSelfEid);
                 join.writeByte(gamemode);
                 join.writeByte(dimension);
                 join.writeByte(1); // difficulty
@@ -206,6 +220,10 @@ public final class PacketBridge {
                 byte[] chunkBytes = new byte[dataLen];
                 in.readBytes(chunkBytes);
 
+                final long expectedGen = session.worldGeneration;
+                session.evictCachedChunk(chunkX, chunkZ);
+                destroyItemFramesInChunk(session, chunkX, chunkZ);
+
                 CompletableFuture
                         .supplyAsync(
                                 () -> session.chunkTranslator.translateFullChunk(alloc, chunkX, chunkZ, order, chunkBytes),
@@ -214,10 +232,18 @@ public final class PacketBridge {
                         .thenAccept(converted -> {
                             if (session.javaChannel.isActive()) {
                                 session.javaChannel.eventLoop().execute(() -> {
+                                    if (!session.javaChannel.isActive() || session.worldGeneration != expectedGen) {
+                                        converted.javaPacketBuf().release();
+                                        return;
+                                    }
                                     session.cacheChunkBlocks(
                                             chunkX, chunkZ, converted.sectionBlockIds(), converted.sectionBlockMetas()
                                     );
-                                    session.sendToJava(converted.javaPacketBuf());
+                                    ByteBuf pktBuf = converted.javaPacketBuf();
+                                    byte[] rawChunkPkt = new byte[pktBuf.readableBytes()];
+                                    pktBuf.getBytes(pktBuf.readerIndex(), rawChunkPkt);
+                                    session.cacheJavaChunkPacket(chunkX, chunkZ, rawChunkPkt);
+                                    session.sendToJava(pktBuf);
                                     if (converted.blockEntities() != null && !converted.blockEntities().isEmpty()) {
                                         for (Map<String, Object> be : converted.blockEntities()) {
                                             int bx = PeNbtReader.getInt(be, "x", 0);
@@ -326,10 +352,11 @@ public final class PacketBridge {
                 session.health = Math.max(0f, Math.min(20f, (float) health));
                 if (session.health <= 0f) {
                     session.awaitingRespawn = true;
+                    session.activeSelfEffects.clear();
                 }
                 sendJavaUpdateHealth(session);
                 if (wasDead && session.health > 0f && session.clientRequestedRespawn) {
-                    sendJavaRespawnSequence(session);
+                    scheduleRespawnCompletionFallback(session, 250);
                 }
             }
             case UPDATE_ATTRIBUTES -> {
@@ -340,6 +367,7 @@ public final class PacketBridge {
                 int count = in.readUnsignedShort();
                 boolean healthOrFoodChanged = false;
                 boolean xpChanged = false;
+                Float movementSpeed = null;
                 boolean wasDead = session.awaitingRespawn || session.health <= 0f;
                 for (int i = 0; i < count && in.readableBytes() >= 14; i++) {
                     in.readFloat(); // min
@@ -351,6 +379,7 @@ public final class PacketBridge {
                             session.health = Math.max(0f, Math.min(20f, value));
                             if (session.health <= 0f) {
                                 session.awaitingRespawn = true;
+                                session.activeSelfEffects.clear();
                             }
                             healthOrFoodChanged = true;
                         } else if (attrName.endsWith("hunger")) {
@@ -365,6 +394,8 @@ public final class PacketBridge {
                         } else if (attrName.endsWith("experience")) {
                             session.xpProgress = Math.max(0f, Math.min(1f, value));
                             xpChanged = true;
+                        } else if (attrName.endsWith("movement") || attrName.endsWith("movementSpeed")) {
+                            movementSpeed = value;
                         }
                     }
                 }
@@ -372,7 +403,7 @@ public final class PacketBridge {
                     sendJavaUpdateHealth(session);
                 }
                 if (wasDead && session.health > 0f && session.clientRequestedRespawn) {
-                    sendJavaRespawnSequence(session);
+                    scheduleRespawnCompletionFallback(session, 250);
                 }
                 if (xpChanged) {
                     ByteBuf xp = alloc.buffer(12);
@@ -381,6 +412,12 @@ public final class PacketBridge {
                     JavaVarIntCodec.writeVarInt(xp, session.xpLevel);
                     JavaVarIntCodec.writeVarInt(xp, 0);
                     session.sendToJava(xp);
+                }
+                if (movementSpeed != null
+                        && !session.activeSelfEffects.containsKey(1)
+                        && !session.activeSelfEffects.containsKey(2)
+                        && Math.abs(movementSpeed - 0.1f) > 1e-4f) {
+                    sendJavaMovementSpeedAttribute(session, Math.max(0.01f, Math.min(1.0f, movementSpeed)));
                 }
             }
             case ENTITY_EVENT -> {
@@ -391,15 +428,93 @@ public final class PacketBridge {
                 int event = in.readUnsignedByte();
                 if (event == 3 && (eid == 0L || eid == session.entityId)) {
                     session.awaitingRespawn = true;
+                    session.activeSelfEffects.clear();
                 }
                 if (event == 2 || event == 3 || event == 9) {
-                    int targetEid = (eid == 0L) ? (int) session.entityId : (int) eid;
+                    long targetPeEid = (eid == 0L) ? session.entityId : eid;
+                    int targetEid = session.resolveJavaEntityId(targetPeEid);
                     ByteBuf status = alloc.buffer(6);
                     JavaVarIntCodec.writeVarInt(status, JavaPacketIds.PLAY_CB_ENTITY_STATUS);
                     status.writeInt(targetEid);
                     status.writeByte(event);
                     session.sendToJava(status);
                 }
+            }
+            case MOB_EFFECT -> {
+                if (in.readableBytes() < 10) {
+                    return;
+                }
+                long eid = in.readLong();
+                int eventId = in.readUnsignedByte();
+                int effectId = in.readUnsignedByte();
+                long targetPeEid = (eid == 0L) ? session.entityId : eid;
+                int javaEid = session.resolveJavaEntityId(targetPeEid);
+                boolean isSelf = (eid == 0L || eid == session.entityId);
+
+                if (eventId == 3) { // EVENT_REMOVE
+                    if (isSelf) {
+                        session.activeSelfEffects.remove(effectId);
+                    }
+                    sendJavaRemoveEntityEffect(session, javaEid, effectId);
+                } else if (eventId == 1 || eventId == 2) { // EVENT_ADD or EVENT_MODIFY
+                    int amplifier = 0;
+                    boolean particles = true;
+                    int duration = 600;
+                    if (in.readableBytes() >= 9) {
+                        // Some 0.15 forks encode amplifier as 4-byte int
+                        amplifier = in.readInt();
+                        particles = in.readByte() != 0;
+                        duration = in.readInt();
+                    } else if (in.readableBytes() >= 6) {
+                        amplifier = in.readByte();
+                        particles = in.readByte() != 0;
+                        duration = in.readInt();
+                    } else if (in.readableBytes() >= 2) {
+                        amplifier = in.readByte();
+                        particles = in.readByte() != 0;
+                    }
+                    int clampedAmp = Math.max(0, Math.min(127, amplifier));
+                    int clampedDuration = (duration < 0 || duration > 32767) ? 32767 : duration;
+                    if (eventId == 2) {
+                        sendJavaRemoveEntityEffect(session, javaEid, effectId);
+                    }
+                    sendJavaEntityEffect(session, javaEid, effectId, clampedAmp, clampedDuration, particles);
+                    if (isSelf) {
+                        session.activeSelfEffects.put(effectId,
+                                new BridgeSession.ActivePotionEffect(effectId, clampedAmp, clampedDuration, particles));
+                    }
+                }
+            }
+            case CHANGE_DIMENSION -> {
+                if (!in.isReadable()) {
+                    return;
+                }
+                int rawDim = in.readByte();
+                int newDim = normalizePeDimension(rawDim);
+                if (in.readableBytes() >= 12) {
+                    float px = in.readFloat();
+                    float py = in.readFloat();
+                    float pz = in.readFloat();
+                    session.x = px;
+                    session.y = snapFeetPrecision(py);
+                    session.z = pz;
+                    session.spawnChunkX = Math.floorDiv((int) Math.floor(px), 16);
+                    session.spawnChunkZ = Math.floorDiv((int) Math.floor(pz), 16);
+                }
+                session.resetWorldState(true);
+                int prevDim = session.dimension;
+                if (newDim == prevDim) {
+                    int tempDim = (newDim == 0) ? 1 : 0;
+                    sendJavaRespawnPacket(session, tempDim, session.gamemode);
+                }
+                session.dimension = newDim;
+                sendJavaRespawnPacket(session, newDim, session.gamemode);
+                sendJavaPlayerAbilities(session);
+                sendJavaHeldItemChange(session);
+                sendJavaUpdateHealth(session);
+                reemitActiveSelfEffects(session);
+                session.pendingInitialPosLook = true;
+                scheduleFallbackPosLook(session, 1500);
             }
             case SET_PLAYER_GAMETYPE -> {
                 if (in.readableBytes() < 4) {
@@ -458,8 +573,17 @@ public final class PacketBridge {
                             continue;
                         }
 
+                        boolean nonZeroUuid = rawUuid.getMostSignificantBits() != 0L || rawUuid.getLeastSignificantBits() != 0L;
+                        if (nonZeroUuid) {
+                            session.realPlayerRawUuids.add(rawUuid);
+                        }
+
                         if (eid != 0L) {
                             UUID javaUuid = session.resolveOrAliasJavaUuid(eid, rawUuid);
+                            if (nonZeroUuid && javaUuid.equals(rawUuid)) {
+                                session.realPlayerJavaUuids.add(javaUuid);
+                            }
+                            session.bumpTabRemovalEpoch(javaUuid);
                             registerPlayerListAndResolveSkin(session, javaUuid, name, skinId, skinData);
                         } else {
                             Set<Long> liveEntities = session.rawUuidToEntities.get(rawUuid);
@@ -467,10 +591,18 @@ public final class PacketBridge {
                                 for (long liveEid : liveEntities) {
                                     UUID javaUuid = session.entityToJavaUuid.get(liveEid);
                                     if (javaUuid != null) {
+                                        if (nonZeroUuid && javaUuid.equals(rawUuid)) {
+                                            session.realPlayerJavaUuids.add(javaUuid);
+                                        }
+                                        session.bumpTabRemovalEpoch(javaUuid);
                                         registerPlayerListAndResolveSkin(session, javaUuid, name, skinId, skinData);
                                     }
                                 }
                             } else {
+                                if (nonZeroUuid) {
+                                    session.realPlayerJavaUuids.add(rawUuid);
+                                }
+                                session.bumpTabRemovalEpoch(rawUuid);
                                 registerPlayerListAndResolveSkin(session, rawUuid, name, skinId, skinData);
                             }
                         }
@@ -479,17 +611,23 @@ public final class PacketBridge {
                     for (int i = 0; i < count && in.readableBytes() >= 16; i++) {
                         UUID rawUuid = readUuid(in);
                         if (!rawUuid.equals(session.uuid)) {
+                            session.realPlayerRawUuids.remove(rawUuid);
                             Set<Long> liveEntities = session.rawUuidToEntities.get(rawUuid);
                             if (liveEntities != null && !liveEntities.isEmpty()) {
                                 for (long liveEid : liveEntities) {
                                     UUID javaUuid = session.entityToJavaUuid.get(liveEid);
                                     if (javaUuid != null) {
+                                        session.realPlayerJavaUuids.remove(javaUuid);
                                         session.pendingPlayerListRemovals.add(javaUuid);
+                                        scheduleNpcTabRemoval(session, javaUuid, 500);
                                     }
                                 }
                             } else if (session.javaUuidOwnerEntityId.containsKey(rawUuid)) {
+                                session.realPlayerJavaUuids.remove(rawUuid);
                                 session.pendingPlayerListRemovals.add(rawUuid);
+                                scheduleNpcTabRemoval(session, rawUuid, 500);
                             } else {
+                                session.realPlayerJavaUuids.remove(rawUuid);
                                 session.playerListProfiles.remove(rawUuid);
                                 session.playerDisplayNames.remove(rawUuid);
                                 session.resolvedPlayerSkins.remove(rawUuid);
@@ -523,12 +661,13 @@ public final class PacketBridge {
                         }
                     } else if (!isSpawnFootprintCached(session)) {
                         session.pendingInitialPosLook = true;
-                        scheduleFallbackPosLook(session);
+                        scheduleFallbackPosLook(session, 800);
                     } else {
                         adjustSpawnYAboveCachedSurface(session);
                         sendJavaPlayerPosLook(session, session.x, session.y, session.z, headYaw, pitch);
                     }
                 } else {
+                    int javaEid = session.resolveJavaEntityId(eid);
                     BridgeSession.SpawnedPlayerState prev = session.spawnedRemotePlayers.get(eid);
                     if (prev != null) {
                         session.spawnedRemotePlayers.put(eid, prev.withPos(px, feetY, pz, bodyYaw, headYaw, pitch));
@@ -537,13 +676,13 @@ public final class PacketBridge {
                     if (tracked != null) {
                         session.trackedEntities.put(eid, tracked.withPos(px, feetY, pz, bodyYaw, pitch));
                         if (!tracked.pureHologram()) {
-                            sendJavaEntityTeleport(session, (int) eid, px, feetY, pz, bodyYaw, pitch);
-                            sendJavaEntityHeadLook(session, (int) eid, headYaw);
+                            sendJavaEntityTeleport(session, javaEid, px, feetY, pz, bodyYaw, pitch);
+                            sendJavaEntityHeadLook(session, javaEid, headYaw);
                         }
                         teleportHologramLines(session, tracked, px, feetY, pz, true);
                     } else {
-                        sendJavaEntityTeleport(session, (int) eid, px, feetY, pz, bodyYaw, pitch);
-                        sendJavaEntityHeadLook(session, (int) eid, headYaw);
+                        sendJavaEntityTeleport(session, javaEid, px, feetY, pz, bodyYaw, pitch);
+                        sendJavaEntityHeadLook(session, javaEid, headYaw);
                     }
                 }
             }
@@ -561,6 +700,7 @@ public final class PacketBridge {
                 session.spawnChunkZ = Math.floorDiv((int) Math.floor(pz), 16);
                 if (session.awaitingRespawn || session.clientRequestedRespawn || session.health <= 0f) {
                     session.cancelPendingPosLook();
+                    session.cancelPendingRespawnFallback();
                     session.pendingInitialPosLook = false;
                     session.health = 20.0f;
                     session.food = 20.0f;
@@ -574,7 +714,7 @@ public final class PacketBridge {
                     }
                 } else if (!isSpawnFootprintCached(session)) {
                     session.pendingInitialPosLook = true;
-                    scheduleFallbackPosLook(session);
+                    scheduleFallbackPosLook(session, 800);
                 } else {
                     adjustSpawnYAboveCachedSurface(session);
                     sendJavaPlayerPosLook(session, session.x, session.y, session.z, session.yaw, session.pitch);
@@ -596,9 +736,17 @@ public final class PacketBridge {
                 if (eid == 0L || eid == session.entityId) {
                     return;
                 }
+                int javaEid = session.resolveJavaEntityId(eid);
                 BridgeSession.TrackedEntityState oldTracked = session.trackedEntities.get(eid);
-                if (oldTracked != null && !oldTracked.hologramArmorStandIds().isEmpty()) {
-                    destroyJavaEntities(session, oldTracked.hologramArmorStandIds());
+                if (oldTracked != null) {
+                    List<Integer> destroyOld = new ArrayList<>();
+                    if (!oldTracked.pureHologram()) {
+                        destroyOld.add(javaEid);
+                    }
+                    if (!oldTracked.hologramArmorStandIds().isEmpty()) {
+                        destroyOld.addAll(oldTracked.hologramArmorStandIds());
+                    }
+                    destroyJavaEntities(session, destroyOld);
                 }
 
                 UUID javaUuid = session.resolveOrAliasJavaUuid(eid, rawUuid);
@@ -645,6 +793,13 @@ public final class PacketBridge {
                     session.playerDisplayNames.putIfAbsent(javaUuid, effectiveName);
                 }
                 session.pendingPlayerListRemovals.remove(javaUuid);
+                boolean isRealPlayer = (rawUuid.getMostSignificantBits() != 0L || rawUuid.getLeastSignificantBits() != 0L)
+                        && session.realPlayerRawUuids.contains(rawUuid)
+                        && javaUuid.equals(rawUuid);
+                if (isRealPlayer) {
+                    session.realPlayerJavaUuids.add(javaUuid);
+                }
+                session.bumpTabRemovalEpoch(javaUuid);
 
                 boolean hadTab = session.activePlayerListUuids.contains(javaUuid);
                 if (!hadTab || !session.resolvedPlayerSkins.containsKey(javaUuid)) {
@@ -660,11 +815,11 @@ public final class PacketBridge {
                         prevSpawned != null ? prevSpawned.leggings() : ItemStack.EMPTY,
                         prevSpawned != null ? prevSpawned.boots() : ItemStack.EMPTY);
                 session.spawnedRemotePlayers.put(eid, state);
-                sendJavaSpawnPlayer(session, state, invisible);
-                sendJavaEntityHeadLook(session, (int) eid, headYaw);
+                sendJavaSpawnPlayer(session, javaEid, state, invisible);
+                sendJavaEntityHeadLook(session, javaEid, headYaw);
 
                 if (!held.isEmpty()) {
-                    sendJavaEntityEquipment(session, (int) eid, 0, held);
+                    sendJavaEntityEquipment(session, javaEid, 0, held);
                 }
 
                 List<Integer> holoIds = Collections.emptyList();
@@ -677,6 +832,9 @@ public final class PacketBridge {
                 session.trackedEntities.put(eid, new BridgeSession.TrackedEntityState(
                         eid, true, javaUuid, px, py, pz, yaw, pitch, false, invisible, rawTag, showTag, holoIds
                 ));
+                if (!isRealPlayer) {
+                    scheduleNpcTabRemoval(session, javaUuid, 600);
+                }
             }
             case ADD_ITEM_ENTITY -> {
                 if (in.readableBytes() < 10) {
@@ -698,11 +856,12 @@ public final class PacketBridge {
                 if (javaItem.isEmpty()) {
                     javaItem = ItemStack.of(1, 1, 0);
                 }
+                int javaEid = session.resolveJavaEntityId(eid);
 
                 // 1. Java Spawn Object (0x0E, type=2 ItemStack, data=1 carries initial velocity)
                 ByteBuf spawnObj = alloc.buffer(32);
                 JavaVarIntCodec.writeVarInt(spawnObj, JavaPacketIds.PLAY_CB_SPAWN_OBJECT);
-                JavaVarIntCodec.writeVarInt(spawnObj, (int) eid);
+                JavaVarIntCodec.writeVarInt(spawnObj, javaEid);
                 spawnObj.writeByte(2);
                 spawnObj.writeInt((int) Math.floor(px * 32.0));
                 spawnObj.writeInt((int) Math.floor(py * 32.0));
@@ -718,7 +877,7 @@ public final class PacketBridge {
                 // 2. Java Entity Metadata (0x1C): index 10, type 5 (Slot) -> header 0xAA
                 ByteBuf meta = alloc.buffer(24);
                 JavaVarIntCodec.writeVarInt(meta, JavaPacketIds.PLAY_CB_ENTITY_METADATA);
-                JavaVarIntCodec.writeVarInt(meta, (int) eid);
+                JavaVarIntCodec.writeVarInt(meta, javaEid);
                 meta.writeByte((5 << 5) | 10);
                 ItemStack.writeJavaSlot(meta, javaItem);
                 meta.writeByte(0x7F);
@@ -730,12 +889,12 @@ public final class PacketBridge {
                 }
                 long targetItemEid = in.readLong();
                 long collectorEid = in.readLong();
-                int actualCollector = (collectorEid == 0L) ? (int) session.entityId : (int) collectorEid;
+                long actualCollectorPe = (collectorEid == 0L) ? session.entityId : collectorEid;
 
                 ByteBuf collect = alloc.buffer(12);
                 JavaVarIntCodec.writeVarInt(collect, JavaPacketIds.PLAY_CB_COLLECT_ITEM);
-                JavaVarIntCodec.writeVarInt(collect, (int) targetItemEid);
-                JavaVarIntCodec.writeVarInt(collect, actualCollector);
+                JavaVarIntCodec.writeVarInt(collect, session.resolveJavaEntityId(targetItemEid));
+                JavaVarIntCodec.writeVarInt(collect, session.resolveJavaEntityId(actualCollectorPe));
                 session.sendToJava(collect);
             }
             case SET_ENTITY_MOTION -> {
@@ -748,9 +907,10 @@ public final class PacketBridge {
                     float sx = in.readFloat();
                     float sy = in.readFloat();
                     float sz = in.readFloat();
+                    int javaEid = session.resolveJavaEntityId((eid == 0L) ? session.entityId : eid);
                     ByteBuf vel = alloc.buffer(14);
                     JavaVarIntCodec.writeVarInt(vel, JavaPacketIds.PLAY_CB_ENTITY_VELOCITY);
-                    JavaVarIntCodec.writeVarInt(vel, (eid == 0L) ? (int) session.entityId : (int) eid);
+                    JavaVarIntCodec.writeVarInt(vel, javaEid);
                     vel.writeShort(clampVelocity(sx));
                     vel.writeShort(clampVelocity(sy));
                     vel.writeShort(clampVelocity(sz));
@@ -770,6 +930,19 @@ public final class PacketBridge {
                 float pitch = in.readFloat();
                 // MCPE 0.14.3 / 0.15 AddEntityPacket has NO modifiers int; metadata follows immediately after pitch
                 PeMetadata meta = PeMetadata.read(in);
+                int javaEid = session.resolveJavaEntityId(eid);
+                BridgeSession.TrackedEntityState oldTracked = session.trackedEntities.get(eid);
+                if (oldTracked != null) {
+                    List<Integer> destroyOld = new ArrayList<>();
+                    if (!oldTracked.pureHologram()) {
+                        destroyOld.add(javaEid);
+                    }
+                    if (!oldTracked.hologramArmorStandIds().isEmpty()) {
+                        destroyOld.addAll(oldTracked.hologramArmorStandIds());
+                    }
+                    destroyJavaEntities(session, destroyOld);
+                }
+
                 boolean invisible = meta.isInvisible();
                 String nametag = meta.nametag() != null ? meta.nametag() : "";
                 boolean showTag = meta.showNametag() == null || meta.showNametag();
@@ -786,29 +959,61 @@ public final class PacketBridge {
                     return;
                 }
 
+                // PE XP Orb (69) -> Java Spawn Experience Orb (0x11)
+                if (type == 69) {
+                    ByteBuf orb = alloc.buffer(20);
+                    JavaVarIntCodec.writeVarInt(orb, JavaPacketIds.PLAY_CB_SPAWN_EXPERIENCE_ORB);
+                    JavaVarIntCodec.writeVarInt(orb, javaEid);
+                    orb.writeInt((int) Math.floor(px * 32.0));
+                    orb.writeInt((int) Math.floor(py * 32.0));
+                    orb.writeInt((int) Math.floor(pz * 32.0));
+                    orb.writeShort(1);
+                    session.sendToJava(orb);
+                    session.trackedEntities.put(eid, new BridgeSession.TrackedEntityState(
+                            eid, false, null, px, py, pz, yaw, pitch, false, invisible, nametag, showTag, Collections.emptyList()
+                    ));
+                    return;
+                }
+
+                // PE Lightning Bolt (93) -> Java Spawn Global Entity (0x2C, type=1)
+                if (type == 93) {
+                    ByteBuf bolt = alloc.buffer(20);
+                    JavaVarIntCodec.writeVarInt(bolt, JavaPacketIds.PLAY_CB_SPAWN_GLOBAL_ENTITY);
+                    JavaVarIntCodec.writeVarInt(bolt, javaEid);
+                    bolt.writeByte(1);
+                    bolt.writeInt((int) Math.floor(px * 32.0));
+                    bolt.writeInt((int) Math.floor(py * 32.0));
+                    bolt.writeInt((int) Math.floor(pz * 32.0));
+                    session.sendToJava(bolt);
+                    return;
+                }
+
                 int javaObjType = mapPeEntityTypeToJavaObject(type);
                 if (javaObjType > 0) {
+                    int objectData = resolveJavaObjectData(type);
                     ByteBuf obj = alloc.buffer(36);
                     JavaVarIntCodec.writeVarInt(obj, JavaPacketIds.PLAY_CB_SPAWN_OBJECT);
-                    JavaVarIntCodec.writeVarInt(obj, (int) eid);
+                    JavaVarIntCodec.writeVarInt(obj, javaEid);
                     obj.writeByte(javaObjType);
                     obj.writeInt((int) Math.floor(px * 32.0));
                     obj.writeInt((int) Math.floor(py * 32.0));
                     obj.writeInt((int) Math.floor(pz * 32.0));
                     obj.writeByte((byte) (pitch * 256.0f / 360.0f));
                     obj.writeByte((byte) (yaw * 256.0f / 360.0f));
-                    obj.writeInt(1);
-                    obj.writeShort(clampVelocity(sx));
-                    obj.writeShort(clampVelocity(sy));
-                    obj.writeShort(clampVelocity(sz));
+                    obj.writeInt(objectData);
+                    if (objectData > 0) {
+                        obj.writeShort(clampVelocity(sx));
+                        obj.writeShort(clampVelocity(sy));
+                        obj.writeShort(clampVelocity(sz));
+                    }
                     session.sendToJava(obj);
 
-                    if (!nametag.isEmpty()) {
-                        List<Integer> holoIds = spawnHologramLines(session, px, py, pz, nametag, true);
-                        session.trackedEntities.put(eid, new BridgeSession.TrackedEntityState(
-                                eid, false, null, px, py, pz, yaw, pitch, false, invisible, nametag, showTag, holoIds
-                        ));
-                    }
+                    List<Integer> holoIds = !nametag.isEmpty()
+                            ? spawnHologramLines(session, px, py, pz, nametag, true)
+                            : Collections.emptyList();
+                    session.trackedEntities.put(eid, new BridgeSession.TrackedEntityState(
+                            eid, false, null, px, py, pz, yaw, pitch, false, invisible, nametag, showTag, holoIds
+                    ));
                     return;
                 }
 
@@ -817,7 +1022,7 @@ public final class PacketBridge {
 
                 ByteBuf mob = alloc.buffer(64);
                 JavaVarIntCodec.writeVarInt(mob, JavaPacketIds.PLAY_CB_SPAWN_MOB);
-                JavaVarIntCodec.writeVarInt(mob, (int) eid);
+                JavaVarIntCodec.writeVarInt(mob, javaEid);
                 mob.writeByte(javaMobType);
                 mob.writeInt((int) Math.floor(px * 32.0));
                 mob.writeInt((int) Math.floor(py * 32.0));
@@ -844,7 +1049,7 @@ public final class PacketBridge {
                 }
                 mob.writeByte(0x7F);
                 session.sendToJava(mob);
-                sendJavaEntityHeadLook(session, (int) eid, yaw);
+                sendJavaEntityHeadLook(session, javaEid, yaw);
 
                 List<Integer> holoIds = Collections.emptyList();
                 if (multiline && showTag) {
@@ -863,19 +1068,15 @@ public final class PacketBridge {
                 if (eid == 0L || eid == session.entityId) {
                     return;
                 }
+                int javaEid = session.resolveJavaEntityId(eid);
                 BridgeSession.TrackedEntityState tracked = session.trackedEntities.get(eid);
                 if (tracked != null) {
                     boolean nextInv = meta.flags() != null ? meta.isInvisible() : tracked.invisible();
                     String nextTag = meta.nametag() != null ? meta.nametag() : tracked.nametag();
                     boolean nextShow = meta.showNametag() != null ? meta.showNametag() : tracked.showNametag();
-                    // Never destroy a spawned Player/NPC permanently when invisibility toggles; keep it as a real player
-                    boolean becomePureHolo = tracked.pureHologram()
-                            || (!tracked.isPlayer() && nextInv && nextTag != null && !nextTag.trim().isEmpty());
+                    boolean becomePureHolo = tracked.pureHologram();
 
                     if (becomePureHolo) {
-                        if (!tracked.pureHologram()) {
-                            destroyJavaEntities(session, List.of((int) eid));
-                        }
                         List<Integer> nextIds = updateOrRecreateHologramLines(
                                 session, tracked, tracked.x(), tracked.y(), tracked.z(), nextTag, false
                         );
@@ -886,7 +1087,7 @@ public final class PacketBridge {
                         ));
                     } else if (tracked.isPlayer()) {
                         if (meta.flags() != null) {
-                            sendJavaSimpleEntityFlags(session, (int) eid, nextInv);
+                            sendJavaSimpleEntityFlags(session, javaEid, nextInv);
                         }
                         List<Integer> nextIds = tracked.hologramArmorStandIds();
                         if (nextTag != null && (nextTag.indexOf('\n') >= 0 || nextTag.length() > 16 || !nextIds.isEmpty())) {
@@ -908,7 +1109,7 @@ public final class PacketBridge {
                     } else {
                         List<Integer> nextIds = tracked.hologramArmorStandIds();
                         if (nextTag != null && (nextTag.indexOf('\n') >= 0 || !nextIds.isEmpty())) {
-                            sendJavaSimpleEntityFlagsAndName(session, (int) eid, nextInv, "", false);
+                            sendJavaSimpleEntityFlagsAndName(session, javaEid, nextInv, "", false);
                             if (nextShow && !nextTag.trim().isEmpty()) {
                                 nextIds = updateOrRecreateHologramLines(
                                         session, tracked, tracked.x(), tracked.y(), tracked.z(), nextTag, true
@@ -918,14 +1119,14 @@ public final class PacketBridge {
                                 nextIds = Collections.emptyList();
                             }
                         } else {
-                            sendJavaSimpleEntityFlagsAndName(session, (int) eid, nextInv, nextTag, nextShow);
+                            sendJavaSimpleEntityFlagsAndName(session, javaEid, nextInv, nextTag, nextShow);
                         }
                         session.trackedEntities.put(eid, tracked.withMeta(nextInv, nextTag, nextShow, nextIds));
                     }
                 } else if (meta.nametag() != null || meta.flags() != null) {
                     String tag = meta.nametag() != null ? meta.nametag() : "";
                     boolean show = meta.showNametag() == null || meta.showNametag();
-                    sendJavaSimpleEntityFlagsAndName(session, (int) eid, meta.isInvisible(),
+                    sendJavaSimpleEntityFlagsAndName(session, javaEid, meta.isInvisible(),
                             tag.indexOf('\n') >= 0 ? tag.substring(0, tag.indexOf('\n')) : tag, show);
                 }
             }
@@ -944,11 +1145,12 @@ public final class PacketBridge {
                 if (tracked != null && tracked.pureHologram()) {
                     return;
                 }
+                int javaEid = session.resolveJavaEntityId(eid);
                 BridgeSession.SpawnedPlayerState prev = session.spawnedRemotePlayers.get(eid);
                 if (prev != null) {
                     session.spawnedRemotePlayers.put(eid, prev.withHeld(held));
                 }
-                sendJavaEntityEquipment(session, (int) eid, 0, held);
+                sendJavaEntityEquipment(session, javaEid, 0, held);
             }
             case MOB_ARMOR_EQUIPMENT -> {
                 if (in.readableBytes() < 16) {
@@ -966,14 +1168,15 @@ public final class PacketBridge {
                 if (tracked != null && tracked.pureHologram()) {
                     return;
                 }
+                int javaEid = session.resolveJavaEntityId(eid);
                 BridgeSession.SpawnedPlayerState prev = session.spawnedRemotePlayers.get(eid);
                 if (prev != null) {
                     session.spawnedRemotePlayers.put(eid, prev.withArmor(helmet, chest, legs, boots));
                 }
-                sendJavaEntityEquipment(session, (int) eid, 4, helmet);
-                sendJavaEntityEquipment(session, (int) eid, 3, chest);
-                sendJavaEntityEquipment(session, (int) eid, 2, legs);
-                sendJavaEntityEquipment(session, (int) eid, 1, boots);
+                sendJavaEntityEquipment(session, javaEid, 4, helmet);
+                sendJavaEntityEquipment(session, javaEid, 3, chest);
+                sendJavaEntityEquipment(session, javaEid, 2, legs);
+                sendJavaEntityEquipment(session, javaEid, 1, boots);
             }
             case SPAWN_EXPERIENCE_ORB -> {
                 if (in.readableBytes() < 14) {
@@ -1099,6 +1302,7 @@ public final class PacketBridge {
                         if (eid == 0L || eid == session.entityId) {
                             continue;
                         }
+                        int javaEid = session.resolveJavaEntityId(eid);
                         BridgeSession.TrackedEntityState tracked = session.trackedEntities.get(eid);
                         BridgeSession.SpawnedPlayerState prevPlayer = session.spawnedRemotePlayers.get(eid);
                         boolean isPlayer = (tracked != null && tracked.isPlayer()) || prevPlayer != null;
@@ -1109,13 +1313,13 @@ public final class PacketBridge {
                         if (tracked != null) {
                             session.trackedEntities.put(eid, tracked.withPos(px, feetY, pz, yaw, pitch));
                             if (!tracked.pureHologram()) {
-                                sendJavaEntityTeleport(session, (int) eid, px, feetY, pz, yaw, pitch);
-                                sendJavaEntityHeadLook(session, (int) eid, headYaw);
+                                sendJavaEntityTeleport(session, javaEid, px, feetY, pz, yaw, pitch);
+                                sendJavaEntityHeadLook(session, javaEid, headYaw);
                             }
                             teleportHologramLines(session, tracked, px, feetY, pz, true);
                         } else {
-                            sendJavaEntityTeleport(session, (int) eid, px, feetY, pz, yaw, pitch);
-                            sendJavaEntityHeadLook(session, (int) eid, headYaw);
+                            sendJavaEntityTeleport(session, javaEid, px, feetY, pz, yaw, pitch);
+                            sendJavaEntityHeadLook(session, javaEid, headYaw);
                         }
                     }
                 } else if (in.readableBytes() >= 23) {
@@ -1129,6 +1333,7 @@ public final class PacketBridge {
                     if (eid == 0L || eid == session.entityId) {
                         break;
                     }
+                    int javaEid = session.resolveJavaEntityId(eid);
                     BridgeSession.TrackedEntityState tracked = session.trackedEntities.get(eid);
                     BridgeSession.SpawnedPlayerState prevPlayer = session.spawnedRemotePlayers.get(eid);
                     boolean isPlayer = (tracked != null && tracked.isPlayer()) || prevPlayer != null;
@@ -1139,13 +1344,13 @@ public final class PacketBridge {
                     if (tracked != null) {
                         session.trackedEntities.put(eid, tracked.withPos(px, feetY, pz, yaw, pitch));
                         if (!tracked.pureHologram()) {
-                            sendJavaEntityTeleport(session, (int) eid, px, feetY, pz, yaw, pitch);
-                            sendJavaEntityHeadLook(session, (int) eid, headYaw);
+                            sendJavaEntityTeleport(session, javaEid, px, feetY, pz, yaw, pitch);
+                            sendJavaEntityHeadLook(session, javaEid, headYaw);
                         }
                         teleportHologramLines(session, tracked, px, feetY, pz, true);
                     } else {
-                        sendJavaEntityTeleport(session, (int) eid, px, feetY, pz, yaw, pitch);
-                        sendJavaEntityHeadLook(session, (int) eid, headYaw);
+                        sendJavaEntityTeleport(session, javaEid, px, feetY, pz, yaw, pitch);
+                        sendJavaEntityHeadLook(session, javaEid, headYaw);
                     }
                 }
             }
@@ -1154,6 +1359,8 @@ public final class PacketBridge {
                 if (eid == 0L || eid == session.entityId) {
                     return;
                 }
+                int javaEid = session.resolveJavaEntityId(eid);
+                session.unbindJavaEntityId(eid);
                 session.spawnedRemotePlayers.remove(eid);
                 UUID removedJavaUuid = session.unbindEntityUuidMapping(eid);
                 if (removedJavaUuid != null && !session.javaUuidOwnerEntityId.containsKey(removedJavaUuid)) {
@@ -1170,7 +1377,7 @@ public final class PacketBridge {
                 BridgeSession.TrackedEntityState tracked = session.trackedEntities.remove(eid);
                 List<Integer> toDestroy = new ArrayList<>();
                 if (tracked == null || !tracked.pureHologram()) {
-                    toDestroy.add((int) eid);
+                    toDestroy.add(javaEid);
                 }
                 if (tracked != null && !tracked.hologramArmorStandIds().isEmpty()) {
                     toDestroy.addAll(tracked.hologramArmorStandIds());
@@ -1437,16 +1644,18 @@ public final class PacketBridge {
             case JavaPacketIds.PLAY_SB_USE_ENTITY -> {
                 int targetEid = JavaVarIntCodec.readVarInt(in);
                 int type = JavaVarIntCodec.readVarInt(in); // 0=INTERACT, 1=ATTACK, 2=INTERACT_AT
-                if (type == 2) {
-                    // Java 1.8.8 always follows INTERACT_AT with INTERACT (0) on non-ArmorStands
-                    return;
-                }
-                long targetPeEid = targetEid;
+                long targetPeEid = session.resolvePeEntityId(targetEid);
+                boolean isHologramArmorStand = false;
                 for (BridgeSession.TrackedEntityState tracked : session.trackedEntities.values()) {
                     if (!tracked.pureHologram() && tracked.hologramArmorStandIds().contains(targetEid)) {
                         targetPeEid = tracked.peEntityId();
+                        isHologramArmorStand = true;
                         break;
                     }
+                }
+                if (type == 2 && !isHologramArmorStand) {
+                    // Java 1.8.8 always follows INTERACT_AT with INTERACT (0) on non-ArmorStands
+                    return;
                 }
                 int peAction = (type == 1) ? 2 : 1; // 2=LEFT_CLICK/ATTACK, 1=RIGHT_CLICK/INTERACT
                 ByteBuf interact = alloc.buffer(10);
@@ -1672,15 +1881,7 @@ public final class PacketBridge {
                     resp.writeFloat((float) session.y);
                     resp.writeFloat((float) session.z);
                     session.sendToPe(resp, true);
-
-                    session.javaChannel.eventLoop().schedule(() -> {
-                        if (session.javaChannel.isActive() && session.clientRequestedRespawn) {
-                            if (session.health <= 0f) {
-                                session.health = 20.0f;
-                            }
-                            sendJavaRespawnSequence(session);
-                        }
-                    }, 600, TimeUnit.MILLISECONDS);
+                    scheduleRespawnCompletionFallback(session, 1200);
                 }
             }
             default -> {
@@ -1852,12 +2053,16 @@ public final class PacketBridge {
     }
 
     private static void scheduleFallbackPosLook(BridgeSession session) {
+        scheduleFallbackPosLook(session, 3500);
+    }
+
+    private static void scheduleFallbackPosLook(BridgeSession session, long delayMs) {
         session.cancelPendingPosLook();
         session.pendingPosLookTask = session.javaChannel.eventLoop().schedule(() -> {
             if (session.javaChannel.isActive() && session.pendingInitialPosLook) {
                 flushInitialPosLook(session);
             }
-        }, 3500, TimeUnit.MILLISECONDS);
+        }, delayMs, TimeUnit.MILLISECONDS);
     }
 
     private static boolean isSpawnFootprintCached(BridgeSession session) {
@@ -2019,37 +2224,57 @@ public final class PacketBridge {
     }
 
     private static void sendJavaRespawnSequence(BridgeSession session) {
+        session.cancelPendingRespawnFallback();
         session.awaitingRespawn = false;
         session.clientRequestedRespawn = false;
         if (session.health <= 0f) {
             session.health = 20.0f;
         }
-        ByteBuf respawn = session.javaChannel.alloc().buffer(20);
-        JavaVarIntCodec.writeVarInt(respawn, JavaPacketIds.PLAY_CB_RESPAWN);
-        respawn.writeInt(session.dimension);
-        respawn.writeByte(1); // difficulty
-        respawn.writeByte(session.gamemode);
-        JavaVarIntCodec.writeString(respawn, "default");
-        session.sendToJava(respawn);
+
+        int radius = Math.max(2, session.config.viewDistance());
+        List<byte[]> chunksToResend = new ArrayList<>();
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                byte[] pktBytes = session.cachedJavaChunkPackets.get(
+                        BridgeSession.chunkKey(session.spawnChunkX + dx, session.spawnChunkZ + dz));
+                if (pktBytes != null && pktBytes.length > 0) {
+                    chunksToResend.add(pktBytes);
+                }
+            }
+        }
+
+        session.resetWorldState(false);
+
+        int tempDim = (session.dimension == 0) ? 1 : 0;
+        sendJavaRespawnPacket(session, tempDim, session.gamemode);
+        sendJavaRespawnPacket(session, session.dimension, session.gamemode);
+
+        for (byte[] rawChunk : chunksToResend) {
+            ByteBuf chunkPkt = session.javaChannel.alloc().buffer(rawChunk.length);
+            chunkPkt.writeBytes(rawChunk);
+            session.sendToJava(chunkPkt);
+        }
+
+        ByteBuf spawnPos = session.javaChannel.alloc().buffer(10);
+        JavaVarIntCodec.writeVarInt(spawnPos, JavaPacketIds.PLAY_CB_SPAWN_POSITION);
+        spawnPos.writeLong(JavaVarIntCodec.encodePosition(
+                (int) Math.floor(session.x), (int) Math.floor(session.y), (int) Math.floor(session.z)));
+        session.sendToJava(spawnPos);
 
         sendJavaPlayerAbilities(session);
-
-        ByteBuf held = session.javaChannel.alloc().buffer(4);
-        JavaVarIntCodec.writeVarInt(held, JavaPacketIds.PLAY_CB_HELD_ITEM_CHANGE);
-        held.writeByte(session.inventoryWindow.getHeldHotbarSlot());
-        session.sendToJava(held);
-
+        sendJavaHeldItemChange(session);
         sendJavaUpdateHealth(session);
         sendJavaPlayerPosLook(session, session.x, session.y, session.z, session.yaw, session.pitch);
         sendJavaWindowItems(session, 0);
+        reemitActiveSelfEffects(session);
     }
 
     private static void sendJavaSpawnPlayer(
-            BridgeSession session, BridgeSession.SpawnedPlayerState state, boolean invisible
+            BridgeSession session, int javaEid, BridgeSession.SpawnedPlayerState state, boolean invisible
     ) {
         ByteBuf spawn = session.javaChannel.alloc().buffer(54);
         JavaVarIntCodec.writeVarInt(spawn, JavaPacketIds.PLAY_CB_SPAWN_PLAYER);
-        JavaVarIntCodec.writeVarInt(spawn, (int) state.entityId());
+        JavaVarIntCodec.writeVarInt(spawn, javaEid);
         spawn.writeLong(state.uuid().getMostSignificantBits());
         spawn.writeLong(state.uuid().getLeastSignificantBits());
         spawn.writeInt((int) Math.floor(state.x() * 32.0));
@@ -2444,6 +2669,7 @@ public final class PacketBridge {
         String profileName = session.playerListProfiles.getOrDefault(javaUuid, sanitizeJavaProfileName(null, javaUuid));
         String displayName = session.playerDisplayNames.getOrDefault(javaUuid, profileName);
 
+        session.bumpTabRemovalEpoch(javaUuid);
         sendJavaPlayerListRemove(session, javaUuid);
         sendJavaPlayerListAdd(
                 session, javaUuid, profileName, displayName, 0,
@@ -2452,29 +2678,33 @@ public final class PacketBridge {
 
         BridgeSession.SpawnedPlayerState spawned = ownerEid != null ? session.spawnedRemotePlayers.get(ownerEid) : null;
         if (spawned != null) {
+            int javaEid = session.resolveJavaEntityId(spawned.entityId());
             ByteBuf destroy = session.javaChannel.alloc().buffer(8);
             JavaVarIntCodec.writeVarInt(destroy, JavaPacketIds.PLAY_CB_DESTROY_ENTITIES);
             JavaVarIntCodec.writeVarInt(destroy, 1);
-            JavaVarIntCodec.writeVarInt(destroy, (int) spawned.entityId());
+            JavaVarIntCodec.writeVarInt(destroy, javaEid);
             session.sendToJava(destroy);
             BridgeSession.TrackedEntityState tracked = session.trackedEntities.get(spawned.entityId());
-            sendJavaSpawnPlayer(session, spawned, tracked != null && tracked.invisible());
-            sendJavaEntityHeadLook(session, (int) spawned.entityId(), spawned.headYaw());
+            sendJavaSpawnPlayer(session, javaEid, spawned, tracked != null && tracked.invisible());
+            sendJavaEntityHeadLook(session, javaEid, spawned.headYaw());
             if (spawned.heldItem() != null && !spawned.heldItem().isEmpty()) {
-                sendJavaEntityEquipment(session, (int) spawned.entityId(), 0, spawned.heldItem());
+                sendJavaEntityEquipment(session, javaEid, 0, spawned.heldItem());
             }
             if (spawned.helmet() != null && !spawned.helmet().isEmpty()) {
-                sendJavaEntityEquipment(session, (int) spawned.entityId(), 4, spawned.helmet());
+                sendJavaEntityEquipment(session, javaEid, 4, spawned.helmet());
             }
             if (spawned.chestplate() != null && !spawned.chestplate().isEmpty()) {
-                sendJavaEntityEquipment(session, (int) spawned.entityId(), 3, spawned.chestplate());
+                sendJavaEntityEquipment(session, javaEid, 3, spawned.chestplate());
             }
             if (spawned.leggings() != null && !spawned.leggings().isEmpty()) {
-                sendJavaEntityEquipment(session, (int) spawned.entityId(), 2, spawned.leggings());
+                sendJavaEntityEquipment(session, javaEid, 2, spawned.leggings());
             }
             if (spawned.boots() != null && !spawned.boots().isEmpty()) {
-                sendJavaEntityEquipment(session, (int) spawned.entityId(), 1, spawned.boots());
+                sendJavaEntityEquipment(session, javaEid, 1, spawned.boots());
             }
+        }
+        if (!session.realPlayerJavaUuids.contains(javaUuid)) {
+            scheduleNpcTabRemoval(session, javaUuid, 600);
         }
     }
 
@@ -3051,6 +3281,9 @@ public final class PacketBridge {
                         PeNbtReader.getLong(innerTag, "map_id", damage));
                 short javaMapId = session.resolveJavaMapId(peMapId);
                 session.itemFramePeMapIds.put(posKey, peMapId);
+                if (!session.lastSentMapDigestByJavaId.containsKey(javaMapId)) {
+                    session.requestedPeMapIds.remove(peMapId);
+                }
                 enqueueMapInfoRequest(session, peMapId);
                 frameItem = ItemStack.of(358, count, javaMapId & 0x7FFF);
             } else {
@@ -3260,20 +3493,187 @@ public final class PacketBridge {
         session.sendToJava(pkt);
     }
 
+    private static int normalizePeDimension(int rawDimension) {
+        return switch (rawDimension) {
+            case 1, -1 -> -1; // PE Nether (1 or -1) -> Java Nether (-1)
+            case 2 -> 1;      // PE End (2) -> Java End (1)
+            default -> 0;     // Overworld (0)
+        };
+    }
+
+    private static void destroyItemFramesInChunk(BridgeSession session, int chunkX, int chunkZ) {
+        if (session.itemFrameEntities.isEmpty()) {
+            return;
+        }
+        List<Long> keysToRemove = new ArrayList<>();
+        List<Integer> eidsToDestroy = new ArrayList<>();
+        for (Map.Entry<Long, Integer> entry : session.itemFrameEntities.entrySet()) {
+            long posKey = entry.getKey();
+            int bx = (int) (posKey >> 38);
+            int bz = (int) ((posKey << 38) >> 38);
+            if (Math.floorDiv(bx, 16) == chunkX && Math.floorDiv(bz, 16) == chunkZ) {
+                keysToRemove.add(posKey);
+                eidsToDestroy.add(entry.getValue());
+            }
+        }
+        for (long key : keysToRemove) {
+            session.itemFrameEntities.remove(key);
+            session.itemFrameFacings.remove(key);
+            session.itemFramePeMapIds.remove(key);
+            session.spawnedItemFrameMetadata.remove(key);
+            session.pendingItemFrameUpdates.remove(key);
+        }
+        destroyJavaEntities(session, eidsToDestroy);
+    }
+
+    private static void scheduleRespawnCompletionFallback(BridgeSession session, long delayMs) {
+        session.cancelPendingRespawnFallback();
+        session.pendingRespawnFallbackTask = session.javaChannel.eventLoop().schedule(() -> {
+            session.pendingRespawnFallbackTask = null;
+            if (session.javaChannel.isActive() && (session.clientRequestedRespawn || session.awaitingRespawn)) {
+                if (session.health <= 0f) {
+                    session.health = 20.0f;
+                }
+                sendJavaRespawnSequence(session);
+            }
+        }, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private static void scheduleNpcTabRemoval(BridgeSession session, UUID javaUuid, long delayMs) {
+        if (javaUuid == null || javaUuid.equals(session.uuid) || session.realPlayerJavaUuids.contains(javaUuid)) {
+            return;
+        }
+        final int expectedEpoch = session.currentTabRemovalEpoch(javaUuid);
+        session.javaChannel.eventLoop().schedule(() -> {
+            if (!session.javaChannel.isActive()) {
+                return;
+            }
+            if (session.currentTabRemovalEpoch(javaUuid) != expectedEpoch) {
+                return;
+            }
+            if (session.realPlayerJavaUuids.contains(javaUuid)) {
+                return;
+            }
+            session.pendingPlayerListRemovals.remove(javaUuid);
+            if (session.activePlayerListUuids.contains(javaUuid)) {
+                sendJavaPlayerListRemove(session, javaUuid);
+            }
+            if (!session.javaUuidOwnerEntityId.containsKey(javaUuid)) {
+                session.playerListProfiles.remove(javaUuid);
+                session.playerDisplayNames.remove(javaUuid);
+                session.resolvedPlayerSkins.remove(javaUuid);
+            }
+        }, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private static void sendJavaRespawnPacket(BridgeSession session, int dimension, int gamemode) {
+        ByteBuf respawn = session.javaChannel.alloc().buffer(20);
+        JavaVarIntCodec.writeVarInt(respawn, JavaPacketIds.PLAY_CB_RESPAWN);
+        respawn.writeInt(dimension);
+        respawn.writeByte(1); // difficulty
+        respawn.writeByte(gamemode);
+        JavaVarIntCodec.writeString(respawn, "default");
+        session.sendToJava(respawn);
+    }
+
+    private static void sendJavaHeldItemChange(BridgeSession session) {
+        ByteBuf held = session.javaChannel.alloc().buffer(4);
+        JavaVarIntCodec.writeVarInt(held, JavaPacketIds.PLAY_CB_HELD_ITEM_CHANGE);
+        held.writeByte(session.inventoryWindow.getHeldHotbarSlot());
+        session.sendToJava(held);
+    }
+
+    private static void sendJavaMovementSpeedAttribute(BridgeSession session, float speed) {
+        int selfJavaEid = session.resolveJavaEntityId(session.entityId);
+        ByteBuf pkt = session.javaChannel.alloc().buffer(48);
+        JavaVarIntCodec.writeVarInt(pkt, JavaPacketIds.PLAY_CB_ENTITY_PROPERTIES);
+        JavaVarIntCodec.writeVarInt(pkt, selfJavaEid);
+        pkt.writeInt(1);
+        JavaVarIntCodec.writeString(pkt, "generic.movementSpeed");
+        pkt.writeDouble((double) speed);
+        JavaVarIntCodec.writeVarInt(pkt, 0);
+        session.sendToJava(pkt);
+    }
+
+    private static int mapPeEffectToJava(int peEffectId) {
+        if (peEffectId == 24) {
+            return 19; // Fatal Poison -> Poison in Java 1.8.8
+        }
+        return (peEffectId >= 1 && peEffectId <= 23) ? peEffectId : -1;
+    }
+
+    private static void sendJavaEntityEffect(
+            BridgeSession session, int javaEid, int peEffectId, int amplifier, int durationTicks, boolean showParticles
+    ) {
+        int javaEffectId = mapPeEffectToJava(peEffectId);
+        if (javaEffectId < 0) {
+            return;
+        }
+        ByteBuf pkt = session.javaChannel.alloc().buffer(16);
+        JavaVarIntCodec.writeVarInt(pkt, JavaPacketIds.PLAY_CB_ENTITY_EFFECT);
+        JavaVarIntCodec.writeVarInt(pkt, javaEid);
+        pkt.writeByte(javaEffectId & 0xFF);
+        pkt.writeByte(Math.max(0, Math.min(127, amplifier)));
+        JavaVarIntCodec.writeVarInt(pkt, Math.max(0, durationTicks));
+        pkt.writeBoolean(!showParticles); // Java 1.8.8 boolean is hideParticles
+        session.sendToJava(pkt);
+    }
+
+    private static void sendJavaRemoveEntityEffect(BridgeSession session, int javaEid, int peEffectId) {
+        int javaEffectId = mapPeEffectToJava(peEffectId);
+        if (javaEffectId < 0) {
+            return;
+        }
+        ByteBuf pkt = session.javaChannel.alloc().buffer(8);
+        JavaVarIntCodec.writeVarInt(pkt, JavaPacketIds.PLAY_CB_REMOVE_ENTITY_EFFECT);
+        JavaVarIntCodec.writeVarInt(pkt, javaEid);
+        pkt.writeByte(javaEffectId & 0xFF);
+        session.sendToJava(pkt);
+    }
+
+    private static void reemitActiveSelfEffects(BridgeSession session) {
+        if (session.activeSelfEffects.isEmpty()) {
+            return;
+        }
+        int selfJavaEid = session.resolveJavaEntityId(session.entityId);
+        for (BridgeSession.ActivePotionEffect eff : session.activeSelfEffects.values()) {
+            sendJavaEntityEffect(session, selfJavaEid, eff.effectId(), eff.amplifier(), eff.durationTicks(), eff.particles());
+        }
+    }
+
     private static int mapPeEntityTypeToJavaObject(int peType) {
         return switch (peType) {
             case 65 -> 50; // Primed TNT
             case 66 -> 70; // Falling Block
+            case 68 -> 75; // Thrown Exp Bottle
+            case 71 -> 51; // Ender Crystal
+            case 72 -> 76; // Firework Rocket
+            case 77 -> 90; // Fishing Hook
             case 80 -> 60; // Arrow
             case 81 -> 61; // Snowball
             case 82 -> 62; // Egg
             case 83 -> 1;  // Painting fallback
-            case 84 -> 10; // Minecart
+            case 84, 96, 97, 98 -> 10; // Minecart & variants
             case 85 -> 63; // Large Fireball
             case 86 -> 73; // Thrown Potion
+            case 87 -> 65; // Ender Pearl
+            case 88 -> 77; // Leash Knot
+            case 89 -> 66; // Wither Skull
             case 90 -> 1;  // Boat
+            case 91 -> 72; // Eye of Ender
             case 93 -> 60; // Lightning fallback
             case 94 -> 64; // Small Fireball
+            default -> 0;
+        };
+    }
+
+    private static int resolveJavaObjectData(int peType) {
+        return switch (peType) {
+            case 66 -> 12; // Falling Block (Sand)
+            case 68, 72, 77, 80, 81, 82, 85, 86, 87, 89, 91, 94 -> 1; // Projectiles carry velocity when data > 0
+            case 96 -> 5;  // Hopper Minecart
+            case 97 -> 3;  // TNT Minecart
+            case 98 -> 1;  // Chest Minecart
             default -> 0;
         };
     }
@@ -3293,7 +3693,7 @@ public final class PacketBridge {
             case 20 -> 99;  // Iron Golem
             case 21 -> 97;  // Snow Golem
             case 22 -> 98;  // Ocelot
-            case 23 -> 100; // Horse
+            case 23, 24, 25, 26, 27 -> 100; // Horse / Donkey / Mule / Skeleton Horse / Zombie Horse
             case 32 -> 54;  // Zombie
             case 33 -> 50;  // Creeper
             case 34 -> 51;  // Skeleton
@@ -3308,6 +3708,14 @@ public final class PacketBridge {
             case 43 -> 61;  // Blaze
             case 44 -> 54;  // Zombie Villager
             case 45 -> 66;  // Witch
+            case 46 -> 51;  // Stray -> Skeleton
+            case 47 -> 54;  // Husk -> Zombie
+            case 48 -> 51;  // Wither Skeleton -> Skeleton
+            case 49, 50 -> 68; // Guardian / Elder Guardian
+            case 52 -> 64;  // Wither
+            case 53 -> 63;  // Ender Dragon
+            case 54 -> 69;  // Shulker -> Endermite/Silverfish fallback (Java 1.8 has no Shulker)
+            case 55 -> 67;  // Endermite
             default -> 90;
         };
     }

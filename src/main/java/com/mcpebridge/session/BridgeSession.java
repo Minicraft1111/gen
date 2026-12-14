@@ -128,6 +128,13 @@ public final class BridgeSession {
             long peMapId
     ) { }
 
+    public record ActivePotionEffect(
+            int effectId,
+            int amplifier,
+            int durationTicks,
+            boolean particles
+    ) { }
+
     public final Channel javaChannel;
     public final ProxyConfig config;
     public final ExecutorService computeExecutor;
@@ -175,7 +182,11 @@ public final class BridgeSession {
     public final Map<UUID, String> lastSentPlayerTextureValue = new ConcurrentHashMap<>();
     public final Set<UUID> activePlayerListUuids = ConcurrentHashMap.newKeySet();
     public final Set<UUID> pendingPlayerListRemovals = ConcurrentHashMap.newKeySet();
+    public final Set<UUID> realPlayerRawUuids = ConcurrentHashMap.newKeySet();
+    public final Set<UUID> realPlayerJavaUuids = ConcurrentHashMap.newKeySet();
+    public final Map<UUID, Integer> tabRemovalEpoch = new ConcurrentHashMap<>();
     public final Set<UUID> skinLookupInFlight = ConcurrentHashMap.newKeySet();
+    public final Map<Integer, ActivePotionEffect> activeSelfEffects = new ConcurrentHashMap<>();
 
     // Keyed by raw server UUID (fallback lookup when PLAYER_LIST arrives without entityId or shared by NPCs)
     public final Map<UUID, String> rawPlayerPeSkinIds = new ConcurrentHashMap<>();
@@ -187,6 +198,8 @@ public final class BridgeSession {
     public final Map<Long, UUID> entityToRawUuid = new ConcurrentHashMap<>();
     public final Map<Long, UUID> entityToJavaUuid = new ConcurrentHashMap<>();
     public final Map<UUID, Long> javaUuidOwnerEntityId = new ConcurrentHashMap<>();
+    public final Map<Long, Integer> peToJavaEntityIds = new ConcurrentHashMap<>();
+    public final Map<Integer, Long> javaToPeEntityIds = new ConcurrentHashMap<>();
     public final Map<Long, SpawnedPlayerState> spawnedRemotePlayers = new ConcurrentHashMap<>();
     public final Map<Long, TrackedEntityState> trackedEntities = new ConcurrentHashMap<>();
 
@@ -222,14 +235,18 @@ public final class BridgeSession {
 
     public final Map<Long, byte[][]> chunkBlockIds = new ConcurrentHashMap<>();
     public final Map<Long, byte[][]> chunkBlockMetas = new ConcurrentHashMap<>();
+    public final Map<Long, byte[]> cachedJavaChunkPackets = new ConcurrentHashMap<>();
+    public volatile long worldGeneration = 0L;
 
     public volatile ScheduledFuture<?> pendingEatTask = null;
     public volatile ScheduledFuture<?> pendingPosLookTask = null;
+    public volatile ScheduledFuture<?> pendingRespawnFallbackTask = null;
     public volatile boolean pendingInitialPosLook = false;
     public volatile int spawnChunkX = 0;
     public volatile int spawnChunkZ = 0;
     public volatile int chunksDelivered = 0;
     private int syntheticWindowSeq = 101;
+    private final AtomicInteger remappedEntitySeq = new AtomicInteger(1_899_999_999);
     private final AtomicInteger syntheticEntitySeq = new AtomicInteger(2_000_000_000);
     private final AtomicInteger mapIdSeq = new AtomicInteger(1);
 
@@ -289,6 +306,10 @@ public final class BridgeSession {
     public UUID resolveOrAliasJavaUuid(long eid, UUID rawUuid) {
         UUID safeRaw = rawUuid != null ? rawUuid : new UUID(0L, 0L);
         if (eid != 0L) {
+            UUID prevRaw = entityToRawUuid.get(eid);
+            if (prevRaw != null && !prevRaw.equals(safeRaw)) {
+                unbindEntityUuidMapping(eid);
+            }
             UUID existing = entityToJavaUuid.get(eid);
             if (existing != null) {
                 return existing;
@@ -335,6 +356,50 @@ public final class BridgeSession {
             javaUuidOwnerEntityId.remove(javaUuid, eid);
         }
         return javaUuid;
+    }
+
+    public int resolveJavaEntityId(long peEid) {
+        Integer existing = peToJavaEntityIds.get(peEid);
+        if (existing != null) {
+            return existing;
+        }
+        if (peEid > 0L && peEid < 1_800_000_000L) {
+            int direct = (int) peEid;
+            Long owner = javaToPeEntityIds.putIfAbsent(direct, peEid);
+            if (owner == null || owner == peEid) {
+                peToJavaEntityIds.put(peEid, direct);
+                return direct;
+            }
+        }
+        while (true) {
+            int candidate = remappedEntitySeq.getAndDecrement();
+            if (candidate <= 1_000_000_000) {
+                remappedEntitySeq.set(1_899_999_999);
+            }
+            if (javaToPeEntityIds.putIfAbsent(candidate, peEid) == null) {
+                peToJavaEntityIds.put(peEid, candidate);
+                return candidate;
+            }
+        }
+    }
+
+    public long resolvePeEntityId(int javaEid) {
+        return javaToPeEntityIds.getOrDefault(javaEid, (long) javaEid);
+    }
+
+    public void unbindJavaEntityId(long peEid) {
+        Integer javaEid = peToJavaEntityIds.remove(peEid);
+        if (javaEid != null) {
+            javaToPeEntityIds.remove(javaEid, peEid);
+        }
+    }
+
+    public int bumpTabRemovalEpoch(UUID javaUuid) {
+        return tabRemovalEpoch.merge(javaUuid, 1, Integer::sum);
+    }
+
+    public int currentTabRemovalEpoch(UUID javaUuid) {
+        return tabRemovalEpoch.getOrDefault(javaUuid, 0);
     }
 
     public synchronized int nextSyntheticWindowId() {
@@ -385,12 +450,30 @@ public final class BridgeSession {
         if (chunkBlockIds.size() > 512) {
             chunkBlockIds.clear();
             chunkBlockMetas.clear();
+            cachedJavaChunkPackets.clear();
         }
         long key = chunkKey(chunkX, chunkZ);
         chunkBlockIds.put(key, sectionIds);
         if (sectionMetas != null) {
             chunkBlockMetas.put(key, sectionMetas);
         }
+    }
+
+    public void evictCachedChunk(int chunkX, int chunkZ) {
+        long key = chunkKey(chunkX, chunkZ);
+        chunkBlockIds.remove(key);
+        chunkBlockMetas.remove(key);
+        cachedJavaChunkPackets.remove(key);
+    }
+
+    public void cacheJavaChunkPacket(int chunkX, int chunkZ, byte[] packetBytes) {
+        if (packetBytes == null || packetBytes.length == 0) {
+            return;
+        }
+        if (cachedJavaChunkPackets.size() > 512) {
+            cachedJavaChunkPackets.clear();
+        }
+        cachedJavaChunkPackets.put(chunkKey(chunkX, chunkZ), packetBytes);
     }
 
     public void updateCachedBlock(int x, int y, int z, int peBlockId) {
@@ -493,11 +576,62 @@ public final class BridgeSession {
         }
     }
 
+    public void cancelPendingRespawnFallback() {
+        ScheduledFuture<?> task = this.pendingRespawnFallbackTask;
+        if (task != null) {
+            task.cancel(false);
+            this.pendingRespawnFallbackTask = null;
+        }
+    }
+
     public void cancelDeliveryFlushTask() {
         ScheduledFuture<?> task = this.deliveryFlushTask;
         if (task != null) {
             task.cancel(false);
             this.deliveryFlushTask = null;
+        }
+    }
+
+    public void resetWorldState(boolean clearCachedChunks) {
+        this.worldGeneration++;
+        cancelPendingEat();
+        cancelPendingPosLook();
+        cancelDeliveryFlushTask();
+        if (clearCachedChunks) {
+            chunkBlockIds.clear();
+            chunkBlockMetas.clear();
+            cachedJavaChunkPackets.clear();
+        }
+        pendingBlockEntities.clear();
+        trackedEntities.clear();
+        spawnedRemotePlayers.clear();
+        entityToRawUuid.clear();
+        entityToJavaUuid.clear();
+        javaUuidOwnerEntityId.clear();
+        rawUuidToEntities.clear();
+        peToJavaEntityIds.clear();
+        javaToPeEntityIds.clear();
+        hiddenNameTeams.clear();
+        itemFrameEntities.clear();
+        itemFrameFacings.clear();
+        itemFramePeMapIds.clear();
+        spawnedItemFrameMetadata.clear();
+        pendingItemFrameUpdates.clear();
+        pendingItemFrameOrder.clear();
+        requestedPeMapIds.clear();
+        pendingMapRequestSet.clear();
+        pendingMapRequestOrder.clear();
+        lastSentMapDigestByJavaId.clear();
+        peMapLastFullDigest.clear();
+        fullTileDigestToCanonicalJavaId.clear();
+        pendingMapPayloads.clear();
+        pendingMapPayloadOrder.clear();
+        skinLookupInFlight.clear();
+        pendingSkinRefreshOrder.clear();
+        pendingSkinRefreshSet.clear();
+        pendingPlayerListRemovals.clear();
+        if (this.entityId != 0L) {
+            resolveJavaEntityId(this.entityId);
         }
     }
 
@@ -526,6 +660,7 @@ public final class BridgeSession {
     public void closeAll(String reason) {
         cancelPendingEat();
         cancelPendingPosLook();
+        cancelPendingRespawnFallback();
         cancelDeliveryFlushTask();
         ByteBuf buffered;
         while ((buffered = preSpawnPePackets.pollFirst()) != null) {

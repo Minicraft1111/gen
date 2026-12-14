@@ -40,10 +40,14 @@ public final class JavaPacketIds {
     public static final int PLAY_CB_ENTITY_HEAD_LOOK = 0x19;
     public static final int PLAY_CB_ENTITY_STATUS = 0x1A;
     public static final int PLAY_CB_ENTITY_METADATA = 0x1C;
+    public static final int PLAY_CB_ENTITY_EFFECT = 0x1D;
+    public static final int PLAY_CB_REMOVE_ENTITY_EFFECT = 0x1E;
     public static final int PLAY_CB_SET_EXPERIENCE = 0x1F;
+    public static final int PLAY_CB_ENTITY_PROPERTIES = 0x20;
     public static final int PLAY_CB_CHUNK_DATA = 0x21;
     public static final int PLAY_CB_BLOCK_CHANGE = 0x23;
     public static final int PLAY_CB_CHANGE_GAME_STATE = 0x2B;
+    public static final int PLAY_CB_SPAWN_GLOBAL_ENTITY = 0x2C;
     public static final int PLAY_CB_OPEN_WINDOW = 0x2D;
     public static final int PLAY_CB_CLOSE_WINDOW = 0x2E;
     public static final int PLAY_CB_SET_SLOT = 0x2F;

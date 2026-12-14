@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.mcpebridge.config.ProxyConfig;
 import com.mcpebridge.inventory.RecipeRegistry;
 import com.mcpebridge.network.raknet.RakNetClient;
+import com.mcpebridge.network.raknet.RakNetServerPinger;
 import com.mcpebridge.protocol.java.JavaPacketIds;
 import com.mcpebridge.protocol.pe.PeProtocolVersion;
 import com.mcpebridge.registry.BlockPaletteTranslator;
@@ -109,26 +110,45 @@ public final class JavaServerHandler extends SimpleChannelInboundHandler<ByteBuf
     private void handleStatus(ChannelHandlerContext ctx, ByteBuf in) {
         int packetId = JavaVarIntCodec.readVarInt(in);
         if (packetId == 0x00) {
-            JsonObject root = new JsonObject();
-            JsonObject version = new JsonObject();
-            version.addProperty("name", "1.8.8");
-            version.addProperty("protocol", JavaPacketIds.PROTOCOL_VERSION);
-            root.add("version", version);
+            RakNetServerPinger.queryAsync(
+                    workerGroup,
+                    config.targetHost(),
+                    config.targetPort(),
+                    config.motd(),
+                    config.maxPlayers()
+            ).whenComplete((status, err) -> {
+                if (!ctx.channel().isActive()) {
+                    return;
+                }
+                RakNetServerPinger.ServerStatus effective = (status != null)
+                        ? status
+                        : new RakNetServerPinger.ServerStatus(config.motd(), 0, config.maxPlayers(), System.currentTimeMillis());
+                ctx.executor().execute(() -> {
+                    if (!ctx.channel().isActive()) {
+                        return;
+                    }
+                    JsonObject root = new JsonObject();
+                    JsonObject version = new JsonObject();
+                    version.addProperty("name", "1.8.8");
+                    version.addProperty("protocol", JavaPacketIds.PROTOCOL_VERSION);
+                    root.add("version", version);
 
-            JsonObject players = new JsonObject();
-            players.addProperty("max", config.maxPlayers());
-            players.addProperty("online", 0);
-            players.add("sample", new JsonArray());
-            root.add("players", players);
+                    JsonObject players = new JsonObject();
+                    players.addProperty("max", effective.maxPlayers());
+                    players.addProperty("online", effective.onlinePlayers());
+                    players.add("sample", new JsonArray());
+                    root.add("players", players);
 
-            JsonObject desc = new JsonObject();
-            desc.addProperty("text", config.motd());
-            root.add("description", desc);
+                    JsonObject desc = new JsonObject();
+                    desc.addProperty("text", effective.motd());
+                    root.add("description", desc);
 
-            ByteBuf out = ctx.alloc().buffer(128);
-            JavaVarIntCodec.writeVarInt(out, 0x00);
-            JavaVarIntCodec.writeString(out, root.toString());
-            ctx.writeAndFlush(out);
+                    ByteBuf out = ctx.alloc().buffer(128);
+                    JavaVarIntCodec.writeVarInt(out, 0x00);
+                    JavaVarIntCodec.writeString(out, root.toString());
+                    ctx.writeAndFlush(out);
+                });
+            });
         } else if (packetId == 0x01) {
             long payload = in.readLong();
             ByteBuf pong = ctx.alloc().buffer(10);
